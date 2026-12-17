@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
@@ -195,6 +195,53 @@ class MemoryRegion:
         return self.base + self.size
 
 
+@dataclass(frozen=True)
+class ModuleInfo:
+    """目标进程加载的模块（用于把指针链终点映射成「模块 + 偏移」）。"""
+
+    name: str
+    base: int
+    size: int
+    path: str = ""
+
+    @property
+    def end(self) -> int:
+        return self.base + self.size
+
+    def contains(self, address: int) -> bool:
+        return self.base <= address < self.end
+
+
+@dataclass
+class WriteEvent:
+    """一次对候选地址的写入（硬件断点 / 模拟监听都会产生）。"""
+
+    address: int
+    instruction_address: int = 0
+    registers: dict[str, int] = field(default_factory=dict)
+    thread_id: int = 0
+    size: int = 0
+    note: str = ""
+
+
+class WriteWatchSession(ABC):
+    """写入监听会话：硬件断点或模拟实现都遵循同一接口。"""
+
+    @property
+    @abstractmethod
+    def active(self) -> bool: ...
+
+    @abstractmethod
+    def start(self) -> None: ...
+
+    @abstractmethod
+    def stop(self) -> None: ...
+
+    @abstractmethod
+    def poll(self) -> list[WriteEvent]:
+        """取出自上次调用以来捕获到的写入事件。"""
+
+
 class MemoryBackend(ABC):
     """内存后端接口。"""
 
@@ -262,6 +309,18 @@ class MemoryBackend(ABC):
     @abstractmethod
     def write(self, address: int, data: bytes) -> int:
         """写入内存，返回实际写入字节数。"""
+
+    def modules(self) -> list[ModuleInfo]:
+        """已加载模块列表；用于把稳定地址换算成「模块 + 偏移」。"""
+        return []
+
+    def stack_ranges(self) -> list[tuple[int, int]]:
+        """线程栈区间（best-effort）；用于排序时排除栈上候选。"""
+        return []
+
+    def create_write_watch(self, addresses: list[int]) -> WriteWatchSession:
+        """创建写入监听（Windows 下是硬件断点）。不支持的平台抛 NotImplementedError。"""
+        raise NotImplementedError("当前后端不支持写入监听 / 硬件断点")
 
     # ------------------------------------------------------------------ 杂项
     def supports_hotkey(self) -> bool:

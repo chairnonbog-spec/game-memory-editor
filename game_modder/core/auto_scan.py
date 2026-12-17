@@ -25,6 +25,7 @@ PAGE_EXECUTE_READ = 0x20
 PAGE_EXECUTE_READWRITE = 0x40
 PAGE_EXECUTE_WRITECOPY = 0x80
 MEM_IMAGE = 0x100000
+MEM_MAPPED = 0x40000
 
 WRITABLE_PROTECTS = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
 READONLY_PROTECTS = PAGE_READONLY | PAGE_EXECUTE_READ | 0x10 | 0x01
@@ -48,7 +49,12 @@ class AutoScanConfig:
     rank_limit: int = 2000
     display_limit: int = 200
     sample_delay: float = 0.01
+    sample_rounds: int = 3
     neighbor_span: int = 0x40
+    array_span: int = 0x100
+    array_threshold: int = 8
+    string_radius: int = 0x40
+    strict_filters: bool = False
 
     def normalized_types(self) -> tuple[ValueType, ...]:
         seen: list[ValueType] = []
@@ -372,19 +378,26 @@ def rank_candidates(
     results: Sequence[ScanResult],
     config: Optional[AutoScanConfig] = None,
 ) -> list[RankedCandidate]:
-    """按可写页、稳定性、邻近同值、地址对齐给候选打分并排序。"""
+    """按可写页、采样变化、邻近同值、对齐、数组/栈/字符串特征打分并排序。
+
+    ``strict_filters=True`` 时先排除栈区 / 映射区 / 只读页 / 紧邻字符串的候选，
+    再进入评分；默认关闭以保持旧行为。
+    """
     config = config or AutoScanConfig()
     if not results:
         return []
-    pool = sorted(results, key=lambda item: item.address)[: max(1, config.rank_limit)]
+    pool_source = list(results)
+    if config.strict_filters:
+        filtered = filter_candidates(reader, pool_source, config)
+        if filtered:
+            pool_source = filtered
+    pool = sorted(pool_source, key=lambda item: item.address)[: max(1, config.rank_limit)]
     regions = _collect_regions(reader)
     bases = [item.base for item in regions]
-    first = _read_values(reader, pool)
-    if config.sample_delay > 0:
-        time.sleep(config.sample_delay)
-    second = _read_values(reader, pool)
-
+    stacks = _stack_ranges(reader)
+    samples = _read_sample_rounds(reader, pool, config)
     addresses = [item.address for item in pool]
+
     ranked: list[RankedCandidate] = []
     for index, item in enumerate(pool):
         address = item.address
@@ -392,11 +405,20 @@ def rank_candidates(
         region = _region_at(regions, bases, address)
         writable = _is_writable(region)
         region_text = _describe_region(region, writable)
+        region_type = int(getattr(region, "region_type", 0) or 0)
+        in_stack = any(start <= address < end for start, end in stacks)
+        mapped = bool(region_type & MEM_MAPPED)
+        near_string = _near_string(reader, address, size, config.string_radius)
 
-        left_value = first.get(address)
-        right_value = second.get(address)
-        stable = left_value is not None and right_value is not None and left_value == right_value
-        current_value = item.value
+        values = [sample.get(address) for sample in samples]
+        present = [value for value in values if value is not None]
+        stable = len(present) == len(samples) and all(
+            values_equal(value, present[0], item.value_type) for value in present[1:]
+        )
+        modified = len(present) >= 2 and any(
+            not values_equal(value, present[0], item.value_type) for value in present[1:]
+        )
+        current_value = present[-1] if present else item.value
 
         lo = bisect_left(addresses, address - config.neighbor_span)
         hi = bisect_right(addresses, address + config.neighbor_span)
@@ -404,8 +426,28 @@ def rank_candidates(
         for other in range(lo, hi):
             if other == index:
                 continue
-            if values_equal(pool[other].value, current_value, item.value_type):
+            if values_equal(pool[other].value, item.value, item.value_type):
                 neighbors += 1
+
+        array_lo = bisect_left(addresses, address - config.array_span)
+        array_hi = bisect_right(addresses, address + config.array_span)
+        array_hits = 0
+        contiguous = 0
+        run = 0
+        previous = None
+        for other in range(array_lo, array_hi):
+            if other == index:
+                continue
+            if values_equal(pool[other].value, item.value, item.value_type):
+                array_hits += 1
+                candidate_address = pool[other].address
+                if previous is not None and candidate_address - previous == size:
+                    run += 1
+                else:
+                    run = 1
+                previous = candidate_address
+                contiguous = max(contiguous, run)
+        array_like = array_hits >= config.array_threshold or contiguous >= 4
 
         aligned_type = address % size == 0
         aligned_16 = address % 16 == 0
@@ -415,11 +457,28 @@ def rank_candidates(
         if writable:
             score += 35
         reasons.append(region_text)
-        if stable:
-            score += 25
-            reasons.append("短时间采样值稳定")
+        if in_stack:
+            score -= 40
+            reasons.append("位于线程栈（已降权）")
+        if mapped:
+            score -= 25
+            reasons.append("位于映射区 MEM_MAPPED（已降权）")
+        if near_string:
+            score -= 30
+            reasons.append("紧邻字符串常量，疑似文本数据（已降权）")
+        if array_like:
+            score -= 30
+            reasons.append(
+                f"±0x{config.array_span:X} 内有 {array_hits} 个同值 / 连续序列，疑似数组或结构体（已降权）"
+            )
+        if modified:
+            score += 15
+            reasons.append("短时间多次采样中发生变化（更像真实数据，加分）")
+        elif stable:
+            score += 10
+            reasons.append("短时间多次采样值稳定")
         else:
-            reasons.append("短时间采样值发生变化")
+            reasons.append("部分采样读取失败")
         if neighbors:
             score += min(20, 10 + 5 * (neighbors - 1))
             reasons.append(f"附近有 {neighbors} 个同值候选")
@@ -440,7 +499,7 @@ def rank_candidates(
                 address=address,
                 value=current_value,
                 value_type=item.value_type,
-                score=min(100, score),
+                score=max(0, min(100, score)),
                 reasons=reasons,
                 writable=writable,
                 stable=stable,
@@ -451,6 +510,37 @@ def rank_candidates(
 
     ranked.sort(key=lambda item: (-item.score, item.address))
     return ranked
+
+
+def filter_candidates(
+    reader,
+    results: Sequence[ScanResult],
+    config: Optional[AutoScanConfig] = None,
+) -> list[ScanResult]:
+    """评分前的硬过滤：栈区、映射区、只读页、紧邻字符串常量。"""
+    config = config or AutoScanConfig()
+    regions = _collect_regions(reader)
+    bases = [item.base for item in regions]
+    stacks = _stack_ranges(reader)
+    kept: list[ScanResult] = []
+    for item in results:
+        address = item.address
+        if any(start <= address < end for start, end in stacks):
+            continue
+        region = _region_at(regions, bases, address)
+        if region is not None:
+            protect = int(getattr(region, "protect", 0) or 0)
+            region_type = int(getattr(region, "region_type", 0) or 0)
+            if region_type & MEM_MAPPED:
+                continue
+            if region_type & MEM_IMAGE:
+                continue
+            if not _is_writable(region) and (protect & READONLY_PROTECTS):
+                continue
+        if _near_string(reader, address, item.value_type.size, config.string_radius):
+            continue
+        kept.append(item)
+    return kept
 
 
 def apply_llm_ranking(candidates: Sequence[RankedCandidate], ranking: Sequence[int]) -> list[RankedCandidate]:
@@ -576,12 +666,52 @@ def _describe_region(region, writable: bool) -> str:
     return "位于不可写页"
 
 
-def _read_values(reader, results: Sequence[ScanResult]) -> dict[int, Number]:
-    values: dict[int, Number] = {}
-    for item in results:
-        try:
-            raw = reader.read(item.address, item.value_type.size)
-            values[item.address] = item.value_type.decode(raw)
-        except Exception:
-            continue
-    return values
+def _stack_ranges(reader) -> list[tuple[int, int]]:
+    try:
+        return list(reader.stack_ranges())
+    except Exception:
+        return []
+
+
+def _read_sample_rounds(reader, results: Sequence[ScanResult], config: AutoScanConfig) -> list[dict[int, Number]]:
+    rounds = max(1, int(config.sample_rounds))
+    samples: list[dict[int, Number]] = []
+    for index in range(rounds):
+        if index and config.sample_delay > 0:
+            time.sleep(config.sample_delay)
+        values: dict[int, Number] = {}
+        for item in results:
+            try:
+                raw = reader.read(item.address, item.value_type.size)
+                values[item.address] = item.value_type.decode(raw)
+            except Exception:
+                continue
+        samples.append(values)
+    return samples
+
+
+def _near_string(reader, address: int, size: int, radius: int) -> bool:
+    """候选附近是否有明显 ASCII / UTF-16 字符串常量。"""
+    if radius <= 0:
+        return False
+    start = max(0, address - radius)
+    length = radius * 2 + size
+    try:
+        data = bytearray(reader.read(start, length))
+    except Exception:
+        return False
+    relative = address - start
+    for index in range(relative, min(len(data), relative + size)):
+        data[index] = 0
+    text = bytes(data).decode("latin-1")
+    if re.search(r"[\x20-\x7e]{4,}", text):
+        return True
+    for index in range(0, len(data) - 3, 2):
+        if (
+            0x20 <= data[index] <= 0x7E
+            and data[index + 1] == 0
+            and 0x20 <= data[index + 2] <= 0x7E
+            and data[index + 3] == 0
+        ):
+            return True
+    return False

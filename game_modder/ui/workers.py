@@ -39,6 +39,33 @@ class ProcessListWorker(QThread):
             self.loaded.emit(windows, processes)
 
 
+class UnknownScanWorker(QThread):
+    """未知初始值：采集全部对齐值作为变化监听起点。"""
+
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, reader, value_type, *, pool_limit: int = 50_000, parent=None) -> None:
+        super().__init__(parent)
+        self._reader = reader
+        self._value_type = value_type
+        self._pool_limit = pool_limit
+
+    def run(self) -> None:
+        from ..core.change_monitor import ChangeMonitor
+
+        try:
+            monitor = ChangeMonitor.from_unknown(
+                self._reader,
+                self._value_type,
+                pool_limit=self._pool_limit,
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.completed.emit(monitor)
+
+
 class AutoScanWorker(QThread):
     """自动定位：多类型扫描 + 评分（可选 LLM），在后台线程执行。"""
 

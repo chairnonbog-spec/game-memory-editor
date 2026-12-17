@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSplitter,
@@ -40,15 +42,20 @@ from ..backend import MemoryBackend
 from ..backend.hotkey import GlobalHotkey, available as hotkey_available, hotkey_display
 from ..core.address_book import AddressBook, AddressEntry, LockManager, read_value, write_value
 from ..core.auto_scan import (
+    AutoScanConfig,
     AutoScanEngine,
     AutoScanOutcome,
     rank_candidates,
     refine_candidates,
     suggest_entry_name,
 )
+from ..core.change_monitor import ChangeMode, ChangeMonitor
+from ..core.disasm import find_write_instruction_before
 from ..core.llm import LlmClient
 from ..core.numparse import parse_for_type
 from ..core.pointer import format_address
+from ..core.pointer_scan import build_stable_address
+from ..core.profile import GameProfile, list_profiles, save_profile
 from ..core.scanner import ScanMode, Scanner, ScanResult, format_bytes
 from ..core.user_config import config_path, load_config, save_config
 from ..core.value_types import ValueType
@@ -56,11 +63,11 @@ from ..ocr import all_engines, create_engine
 from ..ocr.engines import OcrEngine
 from .capture import capture_rect, qimage_to_pil
 from .crosshair import CrosshairButton, CrosshairPicker
-from .dialogs import CandidateDialog, ConfirmOcrDialog, ManualAddressDialog
+from .dialogs import CandidateDialog, ConfirmOcrDialog, ManualAddressDialog, StableAddressDialog
 from .process_model import build_process_groups
 from .selector import RegionSelector
 from .settings_dialog import SettingsDialog
-from .workers import AutoScanWorker, OcrWorker, ProcessListWorker, ScanWorker
+from .workers import AutoScanWorker, OcrWorker, ProcessListWorker, ScanWorker, UnknownScanWorker
 
 RESULT_DISPLAY_LIMIT = 5000
 VALUE_REFRESH_LIMIT = 300
@@ -88,6 +95,10 @@ class MainWindow(QMainWindow):
         self._auto_outcome: Optional[AutoScanOutcome] = None
         self._last_ocr_text = ""
         self._attached_window_title = ""
+        self._monitor: Optional[ChangeMonitor] = None
+        self._unknown_worker: Optional[UnknownScanWorker] = None
+        self._current_results: list = []
+        self._monitor_results: list = []
         self._process_worker: Optional[ProcessListWorker] = None
         self._ocr_worker: Optional[OcrWorker] = None
         self._hotkey: Optional[GlobalHotkey] = None
@@ -178,6 +189,7 @@ class MainWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(6, 0, 0, 0)
+        layout.addWidget(self._build_monitor_group())
         layout.addWidget(self._build_result_group(), 3)
         layout.addWidget(self._build_book_group(), 4)
         return panel
@@ -358,6 +370,51 @@ class MainWindow(QMainWindow):
         layout.addWidget(hint)
         return group
 
+    def _build_monitor_group(self) -> QGroupBox:
+        group = QGroupBox("变化监听（自动收窄）")
+        layout = QVBoxLayout(group)
+
+        self.monitor_count_label = QLabel("未开始：首次扫描后自动进入监听，或点「未知值开始」")
+        self.monitor_count_label.setWordWrap(True)
+        layout.addWidget(self.monitor_count_label)
+        self.monitor_last_label = QLabel("最近变化：-")
+        self.monitor_last_label.setWordWrap(True)
+        self.monitor_last_label.setStyleSheet("color:#8fa3c8;")
+        layout.addWidget(self.monitor_last_label)
+
+        row = QHBoxLayout()
+        self.monitor_increase_button = QPushButton("变大了")
+        self.monitor_decrease_button = QPushButton("变小了")
+        self.monitor_same_button = QPushButton("没变")
+        self.monitor_auto_button = QPushButton("自动方向")
+        for button, mode in (
+            (self.monitor_increase_button, ChangeMode.INCREASED),
+            (self.monitor_decrease_button, ChangeMode.DECREASED),
+            (self.monitor_same_button, ChangeMode.UNCHANGED),
+            (self.monitor_auto_button, ChangeMode.AUTO),
+        ):
+            button.setEnabled(False)
+            button.clicked.connect(lambda _checked=False, m=mode: self.apply_monitor_filter(m))
+            row.addWidget(button)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        self.unknown_button = QPushButton("未知初始值开始")
+        self.unknown_button.setToolTip("不输入数值，采集全部对齐值后按游戏内变化逐步收窄")
+        self.unknown_button.clicked.connect(self.start_unknown_monitor)
+        row.addWidget(self.unknown_button)
+        self.monitor_stop_button = QPushButton("停止监听")
+        self.monitor_stop_button.setEnabled(False)
+        self.monitor_stop_button.clicked.connect(self.stop_change_monitor)
+        row.addWidget(self.monitor_stop_button)
+        self.monitor_stable_button = QPushButton("生成稳定地址…")
+        self.monitor_stable_button.setToolTip("对结果表中选中的地址设置写入断点，反解模块 + 偏移")
+        self.monitor_stable_button.setEnabled(False)
+        self.monitor_stable_button.clicked.connect(self.generate_stable_from_result)
+        row.addWidget(self.monitor_stable_button)
+        layout.addLayout(row)
+        return group
+
     def _build_result_group(self) -> QGroupBox:
         group = QGroupBox("4. 扫描结果")
         layout = QVBoxLayout(group)
@@ -474,6 +531,9 @@ class MainWindow(QMainWindow):
         settings_action = QAction("设置（自动扫描 / AI 辅助）…", self)
         settings_action.triggered.connect(self.open_settings)
         tools.addAction(settings_action)
+        profile_action = QAction("加载游戏档案…", self)
+        profile_action.triggered.connect(self.load_game_profile)
+        tools.addAction(profile_action)
         manual_action = QAction("手动地址 / 偏移链…", self)
         manual_action.triggered.connect(self.add_manual_address)
         tools.addAction(manual_action)
@@ -532,6 +592,10 @@ class MainWindow(QMainWindow):
         self.refresh_timer.setInterval(800)
         self.refresh_timer.timeout.connect(self._on_refresh_tick)
         self.refresh_timer.start()
+
+        self.monitor_timer = QTimer(self)
+        self.monitor_timer.setInterval(1200)
+        self.monitor_timer.timeout.connect(self._peek_monitor)
 
     def _setup_hotkey(self) -> None:
         self._shortcut = QShortcut(QKeySequence("Alt+O"), self)
@@ -687,6 +751,10 @@ class MainWindow(QMainWindow):
         self.scanner = None
         self._auto_outcome = None
         self._attached_window_title = window_title or self._window_title_for_pid(int(pid))
+        self._monitor = None
+        self._monitor_results = []
+        self.monitor_timer.stop()
+        self.monitor_count_label.setText("未开始：首次扫描后自动进入监听，或点「未知值开始」")
         self._clear_result_table()
         if len(self.book) > 0:
             self.book.clear()
@@ -749,6 +817,10 @@ class MainWindow(QMainWindow):
         self.scanner = None
         self._auto_outcome = None
         self._attached_window_title = ""
+        self._monitor = None
+        self._monitor_results = []
+        self.monitor_timer.stop()
+        self.monitor_count_label.setText("未开始：首次扫描后自动进入监听，或点「未知值开始」")
         self._clear_result_table()
         for entry in self.book.entries:
             entry.locked = False
@@ -775,6 +847,7 @@ class MainWindow(QMainWindow):
         else:
             self.scan_status.setText("等待附加进程")
             self.setWindowTitle("游戏数据修改器（单机版）")
+        self._update_monitor_ui()
         self._refresh_status_bar()
 
     # ================================================================== 扫描
@@ -872,6 +945,7 @@ class MainWindow(QMainWindow):
         )
         for button in (self.exact_button, self.increased_button, self.decreased_button, self.unchanged_button):
             button.setEnabled(not scanning and attached)
+        self._update_monitor_ui()
         self.progress.setValue(0 if scanning else self.progress.value())
         if scanning:
             self.scan_status.setText("正在扫描…")
@@ -898,6 +972,303 @@ class MainWindow(QMainWindow):
             self.log("扫描已取消（保留已扫描到的部分结果）")
         if limit:
             self.log("注意：结果数量达到上限，已提前停止；建议用更精确的初始数值")
+        if results and not (self.scanner and self.scanner.last_cancelled):
+            value_type = getattr(self.scanner, "value_type", self._selected_value_type())
+            self.start_change_monitor(
+                ChangeMonitor.from_results(self.backend, value_type, results)
+            )
+
+    # ================================================================== 变化监听
+    def start_change_monitor(self, monitor: ChangeMonitor) -> None:
+        self._monitor = monitor
+        self._monitor_results = []
+        self.monitor_timer.start()
+        self._update_monitor_ui()
+        self.monitor_count_label.setText(f"监听中：{monitor.count} 个候选（只重读这些地址）")
+        self.monitor_last_label.setText("最近变化：等待游戏内数值变化…")
+        self.log(
+            f"进入变化监听：{monitor.count} 个候选；回游戏改变数值后点「变大了 / 变小了 / 没变 / 自动方向」"
+        )
+
+    def _update_monitor_ui(self) -> None:
+        attached = self.backend.is_attached
+        active = self._monitor is not None and self._monitor.count > 0
+        for button in (
+            self.monitor_increase_button,
+            self.monitor_decrease_button,
+            self.monitor_same_button,
+            self.monitor_auto_button,
+        ):
+            button.setEnabled(attached and active and not self._scanning)
+        self.monitor_stop_button.setEnabled(attached and active)
+        self.unknown_button.setEnabled(attached and not self._scanning)
+        self.monitor_stable_button.setEnabled(
+            attached and not self._scanning and bool(self._current_results)
+        )
+
+    def _peek_monitor(self) -> None:
+        monitor = self._monitor
+        if monitor is None or self._scanning or not self.backend.is_attached:
+            return
+        changed = monitor.peek()
+        if changed:
+            latest = changed[-1]
+            self.monitor_last_label.setText(
+                f"最近变化：{format_address(latest.address)}  {latest.old_value} → {latest.new_value}"
+                f"（共 {len(changed)} 个变化）"
+            )
+
+    def apply_monitor_filter(self, mode: ChangeMode) -> None:
+        monitor = self._monitor
+        if monitor is None:
+            QMessageBox.information(self, "提示", "还没有监听候选：请先首次扫描或「未知初始值开始」")
+            return
+        if self._scanning:
+            return
+        result = monitor.filter(mode)
+        self._monitor_results = [
+            ScanResult(address=address, value=value, value_type=monitor.value_type)
+            for address, value in monitor.candidates
+        ]
+        self.monitor_count_label.setText(
+            f"监听中：{monitor.count} 个候选（本轮 {result.before_count} → {result.after_count}）"
+        )
+        if result.changed:
+            latest = result.changed[-1]
+            self.monitor_last_label.setText(
+                f"最近变化：{format_address(latest.address)}  {latest.old_value} → {latest.new_value}"
+            )
+        self.log(result.message)
+        if result.after_count == 0:
+            QMessageBox.information(
+                self,
+                "候选已清零",
+                "没有候选符合这次变化。可能选错了过滤方向，或该数值不是这个类型；"
+                "可换类型重新首扫，或使用「未知初始值开始」。",
+            )
+            self._update_monitor_ui()
+            return
+
+        config = self.app_config.auto_config()
+        if len(self._monitor_results) <= max(50, config.stop_threshold):
+            scan_config = AutoScanConfig(
+                types=(monitor.value_type,),
+                stop_threshold=config.stop_threshold,
+                strict_filters=True,
+                sample_rounds=3,
+            )
+            ranked = rank_candidates(self.backend, self._monitor_results, scan_config)
+            self._fill_result_table(ranked)
+            self.scan_status.setText(
+                f"变化收窄：{len(self._monitor_results)} 个候选，已按可写页 / 采样 / 数组特征排序"
+            )
+            self.log(f"变化收窄后剩余 {len(self._monitor_results)} 个候选，已评分排序（只对剩余项打分）")
+        else:
+            self.scan_status.setText(f"变化收窄：仍有 {len(self._monitor_results)} 个候选，继续按变化过滤")
+            self.log(f"变化收窄后仍有 {len(self._monitor_results)} 个候选，先不评分，继续过滤")
+        self._update_monitor_ui()
+
+    def stop_change_monitor(self) -> None:
+        self.monitor_timer.stop()
+        count = self._monitor.count if self._monitor else 0
+        self._monitor = None
+        self.monitor_count_label.setText(f"监听已停止（停止前 {count} 个候选）")
+        self.monitor_last_label.setText("最近变化：-")
+        self._update_monitor_ui()
+        self.log("已停止变化监听")
+
+    def start_unknown_monitor(self) -> None:
+        if not self.backend.is_attached:
+            QMessageBox.information(self, "提示", "请先附加目标进程")
+            return
+        if self._scanning:
+            return
+        value_type = self._selected_value_type()
+        worker = UnknownScanWorker(self.backend, value_type, pool_limit=50_000, parent=self)
+        worker.completed.connect(self._on_unknown_completed, Qt.QueuedConnection)
+        worker.failed.connect(self._on_unknown_failed, Qt.QueuedConnection)
+        worker.finished.connect(self._on_unknown_finished, Qt.QueuedConnection)
+        self._unknown_worker = worker
+        self.progress.setRange(0, 0)
+        self.scan_status.setText("未知初始值：正在采集可读内存中的对齐数值…")
+        self._set_scanning(True)
+        self.log(f"未知初始值开始：类型 {value_type.value}，采集上限 50000 个地址")
+        worker.start()
+
+    def _on_unknown_completed(self, monitor: ChangeMonitor) -> None:
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100)
+        if monitor.count == 0:
+            QMessageBox.information(self, "没有采集到候选", "目标进程没有可读内存或类型大小异常")
+            return
+        self.start_change_monitor(monitor)
+
+    def _on_unknown_failed(self, message: str) -> None:
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.scan_status.setText(f"未知值采集失败：{message}")
+        self.log(f"未知值采集失败：{message}")
+
+    def _on_unknown_finished(self) -> None:
+        self._set_scanning(False)
+        worker = self._unknown_worker
+        self._unknown_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    # ================================================================== 稳定地址 / 档案
+    def generate_stable_from_result(self) -> None:
+        row = self.result_table.currentRow()
+        if row < 0 or row >= len(self._current_results):
+            QMessageBox.information(self, "提示", "请先在结果表里选中一个地址")
+            return
+        item = self._current_results[row]
+        self.generate_stable_address(item.address, item.value_type, "稳定地址")
+
+    def generate_stable_address(self, address: int, value_type: ValueType, default_name: str) -> None:
+        if not self.backend.is_attached:
+            QMessageBox.information(self, "提示", "请先附加目标进程")
+            return
+        try:
+            session = self.backend.create_write_watch([address])
+            session.start()
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "无法设置写入断点",
+                f"{exc}\n\n当前后端可能不支持硬件断点（Linux 模拟后端支持模拟写入事件）。",
+            )
+            return
+
+        dialog = QProgressDialog(
+            f"已对 {format_address(address)} 设置写入断点。\n请回到游戏改变这个数值（最多等待 15 秒）…",
+            "取消",
+            0,
+            0,
+            self,
+        )
+        dialog.setWindowTitle("等待写入断点命中")
+        dialog.setWindowModality(Qt.NonModal)
+        dialog.setMinimumDuration(0)
+        dialog.show()
+        events = []
+        deadline = time.monotonic() + 15.0
+        try:
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                events = session.poll()
+                if events or dialog.wasCanceled():
+                    break
+                time.sleep(0.05)
+        finally:
+            session.stop()
+            dialog.close()
+
+        if not events:
+            QMessageBox.information(
+                self,
+                "没有捕获到写入",
+                "15 秒内没有检测到该地址被写入。请确认在游戏里真的改变了数值，或该地址不是真实数据。",
+            )
+            return
+        event = events[0]
+        instruction = find_write_instruction_before(
+            self.backend,
+            event.instruction_address,
+            is_64=(getattr(self.backend.process, "arch", "x64") != "x86"),
+        )
+        if instruction is None:
+            QMessageBox.warning(self, "反解失败", "捕获到写入，但无法解码写入指令（可能是不支持的指令形式）")
+            self.log(f"断点命中 0x{event.instruction_address:X}，但无法解码指令")
+            return
+        modules = self.backend.modules()
+        if not modules:
+            QMessageBox.warning(self, "反解失败", "没有拿到模块列表，无法把指针链终点换算成模块 + 偏移")
+            return
+        stable = build_stable_address(self.backend, event, instruction, modules, value_type)
+        if stable is None:
+            QMessageBox.warning(
+                self,
+                "反解失败",
+                "没有找到指向模块静态地址的指针链（可能层级超过 3、使用索引寄存器，或指针在未扫描区域内）。",
+            )
+            self.log(f"断点命中，但指针链未回溯到模块：{instruction.text}")
+            return
+        self.log(
+            f"稳定地址反解成功：{stable.instruction_text}；{stable.describe_chain()}；表达式 {stable.expression}"
+        )
+        self._show_stable_dialog(stable, default_name)
+
+    def _show_stable_dialog(self, stable, default_name: str) -> None:
+        dialog = StableAddressDialog(stable, default_name, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        process_name = self.backend.process.name if self.backend.process else ""
+        profile = GameProfile.from_stable(
+            stable,
+            dialog.entry_name,
+            process_name,
+            note="来自写入断点反解（模拟后端时指令与寄存器为模拟值）",
+        )
+        try:
+            path = save_profile(profile)
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失败", str(exc))
+            return
+        self.log(f"游戏档案已保存：{path}（{profile.expression}）")
+        QMessageBox.information(
+            self,
+            "档案已保存",
+            f"已保存到：\n{path}\n\n下次启动可用「工具 → 加载游戏档案…」直接重算地址。",
+        )
+
+    def load_profile_object(self, profile: GameProfile) -> bool:
+        if not self.backend.is_attached:
+            QMessageBox.information(self, "提示", "请先附加目标进程")
+            return False
+        modules = self.backend.modules()
+        address = profile.resolve(self.backend, modules)
+        if address is None:
+            QMessageBox.warning(
+                self,
+                "档案无法命中",
+                f"模块 {profile.module} 未加载，或指针链读取失败；请确认进程正确、模块基址已变化后偏移仍有效。",
+            )
+            return False
+        try:
+            value = profile.value_type.decode(self.backend.read(address, profile.value_type.size))
+        except Exception as exc:
+            QMessageBox.warning(self, "档案读取失败", str(exc))
+            return False
+        try:
+            entry = self.book.add_from_scan(profile.name, address, profile.value_type, value)
+        except ValueError as exc:
+            QMessageBox.warning(self, "无法加入地址簿", str(exc))
+            return False
+        entry.note = f"游戏档案：{profile.expression}；{profile.note}"
+        entry.lock_value = value
+        self._reload_book_table()
+        self.log(f"已从档案加载：{profile.name} @ {format_address(address)}（{profile.expression}）")
+        return True
+
+    def load_game_profile(self) -> None:
+        profiles = list_profiles()
+        if not profiles:
+            QMessageBox.information(
+                self,
+                "没有游戏档案",
+                "还没有保存过档案。可先对候选地址「生成稳定地址」，命名保存后再来加载。",
+            )
+            return
+        labels = [
+            f"{profile.name}｜{profile.process_name or '未知进程'}｜{profile.module}+0x{profile.module_offset:X}｜{profile.value_type.value}"
+            for profile in profiles
+        ]
+        choice, ok = QInputDialog.getItem(self, "加载游戏档案", "选择档案：", labels, 0, False)
+        if not ok:
+            return
+        index = labels.index(choice)
+        self.load_profile_object(profiles[index])
 
     def _on_scan_failed(self, message: str) -> None:
         self.scan_status.setText(f"扫描失败：{message}")
@@ -1036,6 +1407,14 @@ class MainWindow(QMainWindow):
             )
             return
         self._auto_outcome = outcome
+        if outcome.used_type is not None and outcome.candidates:
+            monitor_results = [
+                ScanResult(address=item.address, value=item.value, value_type=item.value_type)
+                for item in outcome.candidates
+            ]
+            self.start_change_monitor(
+                ChangeMonitor.from_results(self.backend, outcome.used_type, monitor_results)
+            )
         self._update_attach_state()
         self.scan_status.setText(f"自动定位完成：{outcome.total_found} 个候选，已按评分排序")
         self._show_candidates(outcome)
@@ -1046,6 +1425,11 @@ class MainWindow(QMainWindow):
         dialog = CandidateDialog(outcome, default_name, outcome.ocr_text, self)
         if dialog.exec() != QDialog.Accepted:
             self.log("已取消自动定位结果")
+            return
+        candidate = dialog.selected_candidate()
+        if getattr(dialog, "wants_stable", False):
+            if candidate is not None:
+                self.generate_stable_address(candidate.address, candidate.value_type, dialog.entry_name)
             return
         if dialog.wants_narrow:
             QMessageBox.information(
@@ -1133,6 +1517,8 @@ class MainWindow(QMainWindow):
             table.setItem(row, 1, QTableWidgetItem(result.value_type.label))
             table.setItem(row, 2, QTableWidgetItem(result.display_value()))
         total = len(results)
+        self._current_results = list(shown)
+        self._update_monitor_ui()
         if total > len(shown):
             self.result_label.setText(f"结果 {total} 个（仅显示前 {len(shown)} 个）")
         else:
@@ -1147,6 +1533,10 @@ class MainWindow(QMainWindow):
         if self._scanning:
             self.cancel_scan()
         self.scanner = None
+        if self._monitor is not None:
+            self.stop_change_monitor()
+        self._current_results = []
+        self._monitor_results = []
         self._clear_result_table()
         self.scan_status.setText("扫描结果已清空")
         self.log("已清空扫描结果")
@@ -1175,14 +1565,14 @@ class MainWindow(QMainWindow):
             self.log(f"刷新结果值时 {errors} 个地址读取失败（进程可能已退出或内存被释放）")
 
     def add_result_to_book(self) -> None:
-        if not self.scanner or not self.scanner.results:
-            QMessageBox.information(self, "提示", "请先执行扫描")
+        if not self._current_results:
+            QMessageBox.information(self, "提示", "请先执行扫描或变化收窄")
             return
         row = self.result_table.currentRow()
-        if row < 0 or row >= len(self.scanner.results):
+        if row < 0 or row >= len(self._current_results):
             QMessageBox.information(self, "提示", "请先选中一条扫描结果")
             return
-        result = self.scanner.results[row]
+        result = self._current_results[row]
         default_name = f"数值{len(self.book) + 1}"
         name, ok = QInputDialog.getText(self, "加入地址簿", "给这个地址起个名字（如「金币」）：", text=default_name)
         if not ok:
@@ -1594,10 +1984,14 @@ class MainWindow(QMainWindow):
             "工具会按设置的类型顺序依次扫描并给候选评分。\n"
             "3) 在候选面板里确认 Top1（可改名）→ 写入地址簿；候选太多时回游戏改变数值，"
             "再点「继续收窄（自动）」。\n"
-            "4) 需要手动收窄时仍可用「首次扫描 / 变大了 / 变小了」；双击结果也可加入地址簿。\n"
-            "5) 「工具 → 设置」可调整自动扫描类型顺序、命中上限，以及可选的 AI 辅助（默认关闭）。\n\n"
+            "4) 首扫后会自动进入「变化监听」：回游戏改变数值，点「变大了 / 变小了 / 没变 / 自动方向」，"
+            "只重读候选地址；也可以点「未知初始值开始」不输入数值直接监听。\n"
+            "5) 选中结果后点「生成稳定地址…」：工具设置写入断点，等你改变数值后反解写入指令和指针链，"
+            "产出「模块 + 偏移」并保存为游戏档案；下次用「工具 → 加载游戏档案…」直接命中。\n"
+            "6) 「工具 → 设置」可调整自动扫描类型顺序、命中上限，以及可选的 AI 辅助（默认关闭）。\n\n"
             "附加失败会提示具体原因（权限不足 / 位数不匹配 / 受保护进程）。\n"
-            "提示：加密数值、自动指针搜索不在当前范围；已知指针链请用「手动地址 / 偏移链」输入。",
+            "提示：加密数值仍未覆盖；断点反解与指针链当前以 x64 模拟实现为主，真机需复验；"
+            "已知指针链也可用「手动地址 / 偏移链」输入。",
         )
 
     def show_about(self) -> None:
@@ -1628,6 +2022,12 @@ class MainWindow(QMainWindow):
             if self._auto_worker and self._auto_worker.isRunning():
                 self._auto_worker.cancel()
                 self._auto_worker.wait(5000)
+        except RuntimeError:
+            pass
+        try:
+            self.monitor_timer.stop()
+            if self._unknown_worker and self._unknown_worker.isRunning():
+                self._unknown_worker.wait(5000)
         except RuntimeError:
             pass
         try:

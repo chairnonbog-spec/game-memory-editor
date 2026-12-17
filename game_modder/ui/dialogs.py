@@ -235,6 +235,7 @@ class CandidateDialog(QDialog):
         self.resize(860, 480)
         self.outcome = outcome
         self.wants_narrow = False
+        self.wants_stable = False
         self._default_name = default_name or "数值"
         candidates = outcome.candidates
 
@@ -313,13 +314,16 @@ class CandidateDialog(QDialog):
         buttons = QDialogButtonBox()
         save_button = QPushButton("写入地址簿")
         narrow_button = QPushButton("继续收窄")
+        stable_button = QPushButton("生成稳定地址…")
         cancel_button = QPushButton("取消")
         save_button.setDefault(True)
         buttons.addButton(save_button, QDialogButtonBox.AcceptRole)
         buttons.addButton(narrow_button, QDialogButtonBox.AcceptRole)
+        buttons.addButton(stable_button, QDialogButtonBox.AcceptRole)
         buttons.addButton(cancel_button, QDialogButtonBox.RejectRole)
         save_button.clicked.connect(self._accept_selected)
         narrow_button.clicked.connect(self._accept_narrow)
+        stable_button.clicked.connect(self._accept_stable)
         cancel_button.clicked.connect(self.reject)
         layout.addWidget(buttons)
 
@@ -328,10 +332,20 @@ class CandidateDialog(QDialog):
             QMessageBox.information(self, "提示", "请先在候选列表里选择一个地址")
             return
         self.wants_narrow = False
+        self.wants_stable = False
         self.accept()
 
     def _accept_narrow(self) -> None:
         self.wants_narrow = True
+        self.wants_stable = False
+        self.accept()
+
+    def _accept_stable(self) -> None:
+        if self.selected_candidate() is None:
+            QMessageBox.information(self, "提示", "请先在候选列表里选择一个地址")
+            return
+        self.wants_narrow = False
+        self.wants_stable = True
         self.accept()
 
     @property
@@ -343,3 +357,63 @@ class CandidateDialog(QDialog):
         if row < 0 or row >= len(self.outcome.candidates):
             return None
         return self.outcome.candidates[row]
+
+
+class StableAddressDialog(QDialog):
+    """展示断点反解出的稳定地址，并允许命名保存为游戏档案。"""
+
+    def __init__(self, stable, default_name: str = "稳定地址", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("稳定地址（写入断点反解）")
+        self.resize(640, 340)
+        self.stable = stable
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        instruction = QLabel(
+            f"0x{stable.instruction_address:X}  {stable.instruction_text}"
+            + (
+                f"（{stable.instruction_module}+0x{stable.instruction_offset:X}）"
+                if stable.instruction_module
+                else ""
+            )
+        )
+        instruction.setWordWrap(True)
+        form.addRow("写入指令", instruction)
+        form.addRow("模块", QLabel(f"{stable.module} + 0x{stable.module_offset:X}"))
+        form.addRow("基址寄存器", QLabel(f"{stable.base_register} + 0x{stable.final_offset:X}"))
+        form.addRow("有效地址", QLabel(f"0x{stable.effective_address:X}"))
+        form.addRow("指针链层级", QLabel(str(stable.depth)))
+        chain = QLabel(stable.describe_chain())
+        chain.setWordWrap(True)
+        form.addRow("指针链", chain)
+        expression = QLabel(stable.expression)
+        expression.setWordWrap(True)
+        expression.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        form.addRow("表达式", expression)
+        layout.addLayout(form)
+
+        hint = QLabel("保存后下次启动可直接加载档案，不必重新扫描；模块基址变化时按偏移自动重算。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8fa3c8;")
+        layout.addWidget(hint)
+
+        name_row = QHBoxLayout()
+        name_row.addWidget(QLabel("档案名称"))
+        self.name_edit = QLineEdit(default_name)
+        name_row.addWidget(self.name_edit, 1)
+        layout.addLayout(name_row)
+
+        buttons = QDialogButtonBox()
+        save_button = QPushButton("保存档案")
+        cancel_button = QPushButton("取消")
+        save_button.setDefault(True)
+        buttons.addButton(save_button, QDialogButtonBox.AcceptRole)
+        buttons.addButton(cancel_button, QDialogButtonBox.RejectRole)
+        save_button.clicked.connect(self.accept)
+        cancel_button.clicked.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @property
+    def entry_name(self) -> str:
+        return self.name_edit.text().strip() or "稳定地址"

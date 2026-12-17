@@ -15,8 +15,11 @@ from .base import (
     AccessFailure,
     MemoryBackend,
     MemoryRegion,
+    ModuleInfo,
     ProcessInfo,
     WindowInfo,
+    WriteEvent,
+    WriteWatchSession,
     arch_label,
     classify_access_error,
     filter_processes,
@@ -68,6 +71,54 @@ class MockWindow:
         return left <= x < right and top <= y < bottom
 
 
+class MockWriteWatch(WriteWatchSession):
+    """模拟硬件断点：目标地址被写入时生成带指令 / 寄存器的事件。"""
+
+    def __init__(self, backend: "MockMemoryBackend", addresses: list[int]) -> None:
+        self._backend = backend
+        self._addresses = {int(address) for address in addresses}
+        self._events: list[WriteEvent] = []
+        self._active = False
+        self._lock = threading.RLock()
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def start(self) -> None:
+        self._active = True
+
+    def stop(self) -> None:
+        self._active = False
+        try:
+            self._backend._watches.remove(self)
+        except ValueError:
+            pass
+
+    def poll(self) -> list[WriteEvent]:
+        with self._lock:
+            events = list(self._events)
+            self._events.clear()
+        return events
+
+    def notify(self, address: int, size: int) -> None:
+        if not self._active or address not in self._addresses:
+            return
+        # 与演示模块里的 `mov [rbx+0x18], eax`（89 43 18）保持一致
+        registers = {"rbx": address - 0x18, "rip": 0x140001003, "eax": 0}
+        with self._lock:
+            self._events.append(
+                WriteEvent(
+                    address=address,
+                    instruction_address=0x140001003,
+                    registers=registers,
+                    thread_id=1,
+                    size=size,
+                    note="模拟硬件断点：mov [rbx+0x18], eax",
+                )
+            )
+
+
 class MockMemoryBackend(MemoryBackend):
     """基于字节数组的假进程内存。"""
 
@@ -96,6 +147,9 @@ class MockMemoryBackend(MemoryBackend):
         self.read_calls = 0
         self.write_calls = 0
         self.fail_reads = False
+        self._modules: list[ModuleInfo] = []
+        self._stack_ranges: list[tuple[int, int]] = []
+        self._watches: list[MockWriteWatch] = []
 
 
     # ------------------------------------------------------------------ 进程
@@ -169,6 +223,55 @@ class MockMemoryBackend(MemoryBackend):
             message=f"可读写「{process.name}」（{arch_label(process.arch)}）",
             arch=process.arch,
         )
+
+    # ------------------------------------------------------------------ 模块 / 栈 / 断点
+    def add_module(self, module: ModuleInfo) -> None:
+        self._modules.append(module)
+
+    def modules(self) -> list[ModuleInfo]:
+        return list(self._modules)
+
+    def add_stack_range(self, start: int, end: int) -> None:
+        self._stack_ranges.append((int(start), int(end)))
+
+    def stack_ranges(self) -> list[tuple[int, int]]:
+        return list(self._stack_ranges)
+
+    def create_write_watch(self, addresses: list[int]) -> MockWriteWatch:
+        watch = MockWriteWatch(self, addresses)
+        self._watches.append(watch)
+        return watch
+
+    def _notify_watches(self, address: int, size: int) -> None:
+        for watch in list(self._watches):
+            watch.notify(address, size)
+
+    def enable_stable_address_demo(
+        self,
+        candidate_address: int,
+        *,
+        module_base: int = 0x140000000,
+        module_size: int = 0x10000,
+        code_offset: int = 0x1000,
+        static_offset: int = 0x2000,
+        heap_slot: int = 0x21000000,
+        displacement: int = 0x18,
+    ) -> None:
+        """布置一套可反解的模拟现场：mov [rbx+disp], eax + 静态指针链。
+
+        模块静态槽 → 堆槽 → 基址寄存器值（candidate - disp）。
+        """
+        module_name = "mockgame.exe"
+        if not any(item.base == module_base for item in self._modules):
+            self.add_module(ModuleInfo(module_name, module_base, module_size, r"C:\Games\MockGame\mockgame.exe"))
+            if not any(region.base == module_base for region in self.get_process().regions):
+                self.add_region(module_base, module_size, protect=0x20, region_type=0x100000)
+        if not any(region.base == heap_slot for region in self.get_process().regions):
+            self.add_region(heap_slot, 0x1000, protect=0x04, region_type=0x20000)
+        code = b"\x89\x43" + bytes([displacement & 0xFF])
+        self.plant(module_base + code_offset, code)
+        self.plant(heap_slot, (candidate_address - displacement).to_bytes(8, "little"))
+        self.plant(module_base + static_offset, heap_slot.to_bytes(8, "little"))
 
     def attach(self, pid: int) -> ProcessInfo:
         process = self._processes.get(pid)
@@ -256,6 +359,7 @@ class MockMemoryBackend(MemoryBackend):
             region = self._find_region(address, len(data), process, for_write=True)
             offset = address - region.base
             region.data[offset : offset + len(data)] = data
+            self._notify_watches(address, len(data))
             return len(data)
 
     def _write_raw(self, address: int, payload: bytes, pid: Optional[int]) -> None:
@@ -264,6 +368,7 @@ class MockMemoryBackend(MemoryBackend):
             region = self._find_region(address, len(payload), process, for_write=True)
             offset = address - region.base
             region.data[offset : offset + len(payload)] = payload
+            self._notify_watches(address, len(payload))
 
     def simulated_write(self, address: int, payload: bytes) -> None:
         """供测试模拟「游戏内部改变了数值」。"""
