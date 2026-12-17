@@ -1,0 +1,13 @@
+# 运行依赖（Python 3.11+）
+PySide6>=6.6,<7
+psutil>=5.9
+Pillow>=10.0
+pytesseract>=0.3.10
+
+# 可选：Windows 10/11 原生 OCR（推荐，识别率最好）
+# 取消下一行注释后执行 pip install -r requirements.txt
+# winsdk>=1.0.0b10 ; sys_platform == "win32"
+
+# 说明：
+# 1) pytesseract 只是 Python 封装，仍需单独安装 Tesseract-OCR 程序（见 README）。
+# 2) 不安装任何 OCR 依赖时，程序会退回到内置数字模板识别（实验性）。

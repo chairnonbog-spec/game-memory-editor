@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+*.spec
+!game-memory-editor.spec
+.pytest_cache/
+.ruff_cache/

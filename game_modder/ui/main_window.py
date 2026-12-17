@@ -1,0 +1,1205 @@
+"""主窗口：进程 / 取词 / 扫描 / 结果 / 地址簿。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Optional
+
+from PySide6.QtCore import QObject, QRect, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..backend import MemoryBackend
+from ..backend.hotkey import GlobalHotkey, available as hotkey_available, hotkey_display
+from ..core.address_book import AddressBook, AddressEntry, LockManager, read_value, write_value
+from ..core.numparse import parse_for_type
+from ..core.pointer import format_address
+from ..core.scanner import ScanMode, Scanner, format_bytes
+from ..core.value_types import ValueType
+from ..ocr import all_engines, create_engine
+from ..ocr.engines import OcrEngine
+from .capture import capture_rect
+from .dialogs import ConfirmOcrDialog, ManualAddressDialog
+from .selector import RegionSelector
+from .workers import OcrWorker, ProcessListWorker, ScanWorker
+
+RESULT_DISPLAY_LIMIT = 5000
+VALUE_REFRESH_LIMIT = 300
+
+
+class HotkeyBridge(QObject):
+    """把热键线程里的回调安全地送到 UI 线程。"""
+
+    triggered = Signal()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, backend: MemoryBackend, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.backend = backend
+        self.book = AddressBook()
+        self.lock_manager = LockManager(backend, self.book)
+        self.settings = QSettings("TeamTools", "GameMemoryEditor")
+        self.scanner: Optional[Scanner] = None
+        self._scan_worker: Optional[ScanWorker] = None
+        self._process_worker: Optional[ProcessListWorker] = None
+        self._ocr_worker: Optional[OcrWorker] = None
+        self._hotkey: Optional[GlobalHotkey] = None
+        self._scanning = False
+        self._loading_book = False
+        self._demo_loaded = False
+        self._lock_error_logged: set[str] = set()
+        self._ocr_engine_cache = None
+        self._hotkey_bridge = HotkeyBridge(self)
+        self._hotkey_bridge.triggered.connect(self.start_selection, Qt.QueuedConnection)
+        self._selector = RegionSelector(self)
+        self._selector.selected.connect(self._on_region_selected)
+        self._selector.cancelled.connect(self._on_selection_cancelled)
+
+        self._build_ui()
+        self._build_menu()
+        self._load_settings()
+        self._setup_timers()
+        self._setup_hotkey()
+        self._update_attach_state()
+        self.refresh_processes()
+
+    # ================================================================== 构建界面
+    def _build_ui(self) -> None:
+        self.setWindowTitle("游戏数据修改器（单机版）")
+        self.resize(1240, 880)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(10, 8, 10, 8)
+
+        banner = QLabel(
+            "仅限单机 / 离线游戏使用。本工具不包含绕过反作弊、远程线程注入或联网游戏修改功能，请勿用于违规场景。"
+        )
+        banner.setWordWrap(True)
+        banner.setStyleSheet(
+            "background:#3a2f1b;color:#ffd48a;border:1px solid #6b5526;border-radius:4px;padding:6px 10px;"
+        )
+        outer.addWidget(banner)
+
+        vertical = QSplitter(Qt.Vertical)
+        upper = QSplitter(Qt.Horizontal)
+        upper.addWidget(self._build_left_panel())
+        upper.addWidget(self._build_right_panel())
+        upper.setStretchFactor(0, 0)
+        upper.setStretchFactor(1, 1)
+        upper.setSizes([450, 740])
+        vertical.addWidget(upper)
+        vertical.addWidget(self._build_log_panel())
+        vertical.setSizes([710, 96])
+        outer.addWidget(vertical, 1)
+
+        self.status_backend = QLabel()
+        self.status_attach = QLabel()
+        self.status_ocr = QLabel()
+        self.statusBar().addWidget(self.status_backend, 0)
+        self.statusBar().addPermanentWidget(self.status_attach)
+        self.statusBar().addPermanentWidget(self.status_ocr)
+        self._refresh_status_bar()
+
+    def _build_left_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 6, 0)
+        layout.addWidget(self._build_process_group())
+        layout.addWidget(self._build_capture_group())
+        layout.addWidget(self._build_scan_group())
+        layout.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(panel)
+        scroll.setMinimumWidth(430)
+        return scroll
+
+    def _build_right_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(6, 0, 0, 0)
+        layout.addWidget(self._build_result_group(), 3)
+        layout.addWidget(self._build_book_group(), 4)
+        return panel
+
+    def _build_process_group(self) -> QGroupBox:
+        group = QGroupBox("1. 选择进程")
+        layout = QVBoxLayout(group)
+
+        row = QHBoxLayout()
+        self.process_filter = QLineEdit()
+        self.process_filter.setPlaceholderText("按进程名过滤，例如 game.exe")
+        self.process_filter.setClearButtonEnabled(True)
+        self.process_filter.textChanged.connect(self._on_filter_changed)
+        row.addWidget(self.process_filter, 1)
+        self.refresh_button = QPushButton("刷新")
+        self.refresh_button.clicked.connect(self.refresh_processes)
+        row.addWidget(self.refresh_button)
+        layout.addLayout(row)
+
+        self.process_table = self._make_table(["PID", "进程名", "架构"])
+        self.process_table.setMinimumHeight(88)
+        header = self.process_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.process_table.itemDoubleClicked.connect(lambda _: self.attach_selected())
+        layout.addWidget(self.process_table, 1)
+
+        row = QHBoxLayout()
+        self.attach_button = QPushButton("附加")
+        self.attach_button.clicked.connect(self.attach_selected)
+        self.detach_button = QPushButton("脱离")
+        self.detach_button.clicked.connect(self.detach_process)
+        self.process_info = QLabel("未附加进程")
+        self.process_info.setStyleSheet("color:#8fa3c8;")
+        row.addWidget(self.attach_button)
+        row.addWidget(self.detach_button)
+        row.addWidget(self.process_info, 1)
+        layout.addLayout(row)
+        return group
+
+    def _build_capture_group(self) -> QGroupBox:
+        group = QGroupBox("2. 框选取词（截图 + OCR）")
+        layout = QVBoxLayout(group)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("全局热键"))
+        self.hotkey_edit = QLineEdit("ctrl+alt+o")
+        self.hotkey_edit.setMaximumWidth(130)
+        row.addWidget(self.hotkey_edit)
+        self.hotkey_apply = QPushButton("应用")
+        self.hotkey_apply.clicked.connect(self._apply_hotkey)
+        row.addWidget(self.hotkey_apply)
+        self.hotkey_status = QLabel("")
+        self.hotkey_status.setStyleSheet("color:#8fa3c8;")
+        row.addWidget(self.hotkey_status, 1)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        self.capture_button = QPushButton("框选识别（Alt+O）")
+        self.capture_button.clicked.connect(self.start_selection)
+        row.addWidget(self.capture_button, 1)
+        self.ocr_combo = QComboBox()
+        self.ocr_combo.addItem("自动选择 OCR", "")
+        for engine in all_engines():
+            mark = "" if self._engine_ready(engine) else "（不可用）"
+            self.ocr_combo.addItem(f"{engine.label}{mark}", engine.key)
+        self.ocr_combo.currentIndexChanged.connect(self._on_ocr_engine_changed)
+        row.addWidget(self.ocr_combo)
+        layout.addLayout(row)
+
+        hint = QLabel("支持千分位与前后缀，例如「金币: 1,234」。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8fa3c8;")
+        layout.addWidget(hint)
+        return group
+
+    def _build_scan_group(self) -> QGroupBox:
+        group = QGroupBox("3. 扫描")
+        layout = QVBoxLayout(group)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("类型"))
+        self.type_combo = QComboBox()
+        for value_type in ValueType:
+            self.type_combo.addItem(f"{value_type.label}（{value_type.value}）", value_type.value)
+        row.addWidget(self.type_combo, 1)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("首次值"))
+        self.first_value_edit = QLineEdit()
+        self.first_value_edit.setPlaceholderText("例如 1234 / 1,234 / 99.5")
+        row.addWidget(self.first_value_edit, 1)
+        self.first_scan_button = QPushButton("首次扫描")
+        self.first_scan_button.clicked.connect(self.start_first_scan)
+        row.addWidget(self.first_scan_button)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("再次扫描"))
+        self.rescan_value_edit = QLineEdit()
+        self.rescan_value_edit.setPlaceholderText("精确值（可留空）")
+        row.addWidget(self.rescan_value_edit, 1)
+        self.exact_button = QPushButton("精确值")
+        self.exact_button.clicked.connect(lambda: self.start_rescan(ScanMode.EXACT))
+        row.addWidget(self.exact_button)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        self.increased_button = QPushButton("变大了")
+        self.increased_button.clicked.connect(lambda: self.start_rescan(ScanMode.INCREASED))
+        self.decreased_button = QPushButton("变小了")
+        self.decreased_button.clicked.connect(lambda: self.start_rescan(ScanMode.DECREASED))
+        self.unchanged_button = QPushButton("未变化")
+        self.unchanged_button.clicked.connect(lambda: self.start_rescan(ScanMode.UNCHANGED))
+        for button in (self.increased_button, self.decreased_button, self.unchanged_button):
+            row.addWidget(button, 1)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(True)
+        self.progress.setFormat("%p%")
+        row.addWidget(self.progress, 1)
+        self.cancel_button = QPushButton("取消")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel_scan)
+        row.addWidget(self.cancel_button)
+        layout.addLayout(row)
+
+        self.scan_status = QLabel("等待附加进程")
+        self.scan_status.setStyleSheet("color:#8fa3c8;")
+        self.scan_status.setWordWrap(True)
+        layout.addWidget(self.scan_status)
+
+        hint = QLabel("找不到？可能是加密数值或指针链，请用「手动地址 / 偏移链」入口。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#6f7f99;")
+        layout.addWidget(hint)
+        return group
+
+    def _build_result_group(self) -> QGroupBox:
+        group = QGroupBox("4. 扫描结果")
+        layout = QVBoxLayout(group)
+
+        row = QHBoxLayout()
+        self.result_label = QLabel("尚无结果")
+        self.result_label.setStyleSheet("color:#8fa3c8;")
+        row.addWidget(self.result_label, 1)
+        self.refresh_values_button = QPushButton("刷新值")
+        self.refresh_values_button.clicked.connect(self.refresh_result_values)
+        row.addWidget(self.refresh_values_button)
+        self.add_book_button = QPushButton("加入地址簿")
+        self.add_book_button.clicked.connect(self.add_result_to_book)
+        row.addWidget(self.add_book_button)
+        self.clear_result_button = QPushButton("清空")
+        self.clear_result_button.clicked.connect(self.clear_scan_results)
+        row.addWidget(self.clear_result_button)
+        layout.addLayout(row)
+
+        self.result_table = self._make_table(["地址", "类型", "当前值"])
+        self.result_table.itemDoubleClicked.connect(lambda _: self.add_result_to_book())
+        self.result_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        layout.addWidget(self.result_table, 1)
+        return group
+
+    def _build_book_group(self) -> QGroupBox:
+        group = QGroupBox("5. 地址簿（命名 / 实时值 / 写入 / 锁定）")
+        layout = QVBoxLayout(group)
+
+        row = QHBoxLayout()
+        self.manual_button = QPushButton("手动地址 / 偏移链…")
+        self.manual_button.clicked.connect(self.add_manual_address)
+        row.addWidget(self.manual_button)
+        self.book_refresh_button = QPushButton("刷新值")
+        self.book_refresh_button.clicked.connect(self.refresh_book_values)
+        row.addWidget(self.book_refresh_button)
+        self.book_remove_button = QPushButton("删除选中")
+        self.book_remove_button.clicked.connect(self.remove_book_entry)
+        row.addWidget(self.book_remove_button)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        self.book_table = self._make_table(["名称", "类型", "地址", "当前值", "锁定", "备注"])
+        self.book_table.setMinimumHeight(150)
+        self.book_table.itemChanged.connect(self._on_book_item_changed)
+        header = self.book_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        layout.addWidget(self.book_table, 1)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("新值"))
+        self.write_value_edit = QLineEdit()
+        self.write_value_edit.setPlaceholderText("要写入的数值")
+        row.addWidget(self.write_value_edit, 1)
+        self.write_button = QPushButton("写入选中")
+        self.write_button.clicked.connect(self.write_selected_entry)
+        row.addWidget(self.write_button)
+        self.lock_button = QPushButton("锁定选中")
+        self.lock_button.clicked.connect(self.lock_selected_entry)
+        row.addWidget(self.lock_button)
+        self.unlock_button = QPushButton("解锁选中")
+        self.unlock_button.clicked.connect(self.unlock_selected_entry)
+        row.addWidget(self.unlock_button)
+        layout.addLayout(row)
+
+        hint = QLabel("锁定 = 每 250ms 把锁定值写回（适合生命值 / 金币）；双击结果行也可直接加入地址簿。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#6f7f99;")
+        layout.addWidget(hint)
+        return group
+
+    def _build_log_panel(self) -> QWidget:
+        wrapper = QWidget()
+        layout = QVBoxLayout(wrapper)
+        layout.setContentsMargins(0, 4, 0, 0)
+        label = QLabel("运行日志")
+        label.setStyleSheet("color:#8fa3c8;")
+        layout.addWidget(label)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(800)
+        self.log_view.setStyleSheet("font-family:Consolas,'Microsoft YaHei';font-size:12px;")
+        layout.addWidget(self.log_view, 1)
+        return wrapper
+
+    def _make_table(self, headers: list[str]) -> QTableWidget:
+        table = QTableWidget(0, len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.verticalHeader().setVisible(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.horizontalHeader().setStretchLastSection(True)
+        return table
+
+    def _build_menu(self) -> None:
+        menu = self.menuBar()
+        file_menu = menu.addMenu("文件(&F)")
+        quit_action = QAction("退出", self)
+        quit_action.setShortcut(QKeySequence.Quit)
+        quit_action.triggered.connect(self.close)
+        file_menu.addAction(quit_action)
+
+        tools = menu.addMenu("工具(&T)")
+        refresh_action = QAction("刷新进程列表", self)
+        refresh_action.setShortcut(QKeySequence("F5"))
+        refresh_action.triggered.connect(self.refresh_processes)
+        tools.addAction(refresh_action)
+        manual_action = QAction("手动地址 / 偏移链…", self)
+        manual_action.triggered.connect(self.add_manual_address)
+        tools.addAction(manual_action)
+        tools.addSeparator()
+        clear_results_action = QAction("清空扫描结果", self)
+        clear_results_action.triggered.connect(self.clear_scan_results)
+        tools.addAction(clear_results_action)
+        clear_book_action = QAction("清空地址簿", self)
+        clear_book_action.triggered.connect(self.clear_address_book)
+        tools.addAction(clear_book_action)
+        if self.backend.key == "mock":
+            tools.addSeparator()
+            demo_action = QAction("演示：注入示例数值（模拟后端）", self)
+            demo_action.triggered.connect(self.inject_demo_values)
+            tools.addAction(demo_action)
+
+        help_menu = menu.addMenu("帮助(&H)")
+        guide_action = QAction("使用说明", self)
+        guide_action.triggered.connect(self.show_guide)
+        help_menu.addAction(guide_action)
+        about_action = QAction("关于 / 合规说明", self)
+        about_action.triggered.connect(self.show_about)
+        help_menu.addAction(about_action)
+
+    # ================================================================== 设置 / 定时器
+    def _load_settings(self) -> None:
+        hotkey = self.settings.value("hotkey", "ctrl+alt+o", type=str)
+        self.hotkey_edit.setText(hotkey)
+        value_type = self.settings.value("value_type", ValueType.INT32.value, type=str)
+        index = self.type_combo.findData(value_type)
+        if index >= 0:
+            self.type_combo.setCurrentIndex(index)
+        engine_key = self.settings.value("ocr_engine", "", type=str)
+        if engine_key:
+            index = self.ocr_combo.findData(engine_key)
+            if index >= 0:
+                self.ocr_combo.setCurrentIndex(index)
+        geometry = self.settings.value("geometry")
+        if geometry:
+            self.restoreGeometry(geometry)
+        self._refresh_status_bar()
+
+    def _save_settings(self) -> None:
+        self.settings.setValue("hotkey", self.hotkey_edit.text().strip() or "ctrl+alt+o")
+        self.settings.setValue("value_type", self.type_combo.currentData())
+        self.settings.setValue("ocr_engine", self.ocr_combo.currentData() or "")
+        self.settings.setValue("geometry", self.saveGeometry())
+
+    def _setup_timers(self) -> None:
+        self.lock_timer = QTimer(self)
+        self.lock_timer.setInterval(250)
+        self.lock_timer.timeout.connect(self._on_lock_tick)
+        self.lock_timer.start()
+
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.setInterval(800)
+        self.refresh_timer.timeout.connect(self._on_refresh_tick)
+        self.refresh_timer.start()
+
+        self.filter_timer = QTimer(self)
+        self.filter_timer.setSingleShot(True)
+        self.filter_timer.setInterval(280)
+        self.filter_timer.timeout.connect(self.refresh_processes)
+
+    def _setup_hotkey(self) -> None:
+        self._shortcut = QShortcut(QKeySequence("Alt+O"), self)
+        self._shortcut.activated.connect(self.start_selection)
+        self._register_hotkey(self.hotkey_edit.text().strip() or "ctrl+alt+o")
+
+    def _register_hotkey(self, spec: str) -> None:
+        if self._hotkey:
+            self._hotkey.stop()
+            self._hotkey = None
+        if not hotkey_available():
+            self.hotkey_status.setText("非 Windows：仅窗口内 Alt+O 生效")
+            self.log("当前系统不支持全局热键，已退回窗口内快捷键 Alt+O")
+            return
+        hotkey = GlobalHotkey(spec, callback=self._hotkey_bridge.triggered.emit)
+        if hotkey.start():
+            self._hotkey = hotkey
+            self.hotkey_status.setText(f"已注册 {hotkey_display(spec)}")
+            self.log(f"全局热键已注册：{hotkey_display(spec)}")
+        else:
+            self.hotkey_status.setText("热键注册失败，见日志")
+            self.log(f"全局热键注册失败：{hotkey.error}")
+
+    def _apply_hotkey(self) -> None:
+        spec = self.hotkey_edit.text().strip()
+        if not spec:
+            QMessageBox.warning(self, "提示", "热键不能为空")
+            return
+        self._register_hotkey(spec)
+        self._save_settings()
+
+    # ================================================================== 进程
+    def _on_filter_changed(self, _text: str) -> None:
+        self.filter_timer.start()
+
+    def refresh_processes(self) -> None:
+        if self._process_worker and self._process_worker.isRunning():
+            self._process_worker.cancel()
+        worker = ProcessListWorker(self.backend, self.process_filter.text().strip(), self)
+        worker.loaded.connect(self._on_processes_loaded)
+        worker.failed.connect(self._on_processes_failed)
+        worker.finished.connect(lambda item=worker: self._on_process_worker_finished(item))
+        self._process_worker = worker
+        self.refresh_button.setEnabled(False)
+        worker.start()
+
+    def _on_process_worker_finished(self, worker: ProcessListWorker) -> None:
+        if self._process_worker is worker:
+            self._process_worker = None
+        worker.deleteLater()
+
+    def _on_processes_loaded(self, processes: list) -> None:
+        self.refresh_button.setEnabled(True)
+        table = self.process_table
+        table.setRowCount(len(processes))
+        for row, info in enumerate(processes):
+            pid_item = QTableWidgetItem(str(info.pid))
+            pid_item.setData(Qt.UserRole, info.pid)
+            name_item = QTableWidgetItem(info.name)
+            name_item.setToolTip(info.exe_path or info.name)
+            table.setItem(row, 0, pid_item)
+            table.setItem(row, 1, name_item)
+            table.setItem(row, 2, QTableWidgetItem(info.arch_label))
+        self.log(f"进程列表已刷新，共 {len(processes)} 项（过滤：{self.process_filter.text().strip() or '无'}）")
+
+    def _on_processes_failed(self, message: str) -> None:
+        self.refresh_button.setEnabled(True)
+        self.log(f"枚举进程失败：{message}")
+
+    def _selected_pid(self) -> Optional[int]:
+        row = self.process_table.currentRow()
+        if row < 0:
+            return None
+        item = self.process_table.item(row, 0)
+        return int(item.data(Qt.UserRole)) if item else None
+
+    def attach_selected(self) -> None:
+        pid = self._selected_pid()
+        if pid is None:
+            QMessageBox.information(self, "提示", "请先在进程列表中选择一个进程")
+            return
+        if self._scanning:
+            QMessageBox.information(self, "提示", "扫描进行中，请先取消扫描")
+            return
+        try:
+            info = self.backend.attach(pid)
+        except Exception as exc:
+            QMessageBox.critical(self, "附加失败", str(exc))
+            self.log(f"附加 PID {pid} 失败：{exc}")
+            return
+        self.scanner = None
+        self._clear_result_table()
+        if len(self.book) > 0:
+            self.book.clear()
+            self._reload_book_table()
+            self.log("已清空地址簿：切换到新进程后旧地址可能失效，避免误写")
+        self._update_attach_state()
+        self.log(f"已附加：{info.name}（PID {info.pid}，{info.arch_label}，指针 {self.backend.pointer_size} 字节）")
+        if self.backend.key == "mock":
+            self.log("模拟后端：可从「工具 → 演示：注入示例数值」生成内存数据")
+        self.refresh_book_values()
+
+    def detach_process(self) -> None:
+        if self._scanning:
+            self.cancel_scan()
+        self.backend.detach()
+        self.scanner = None
+        self._clear_result_table()
+        for entry in self.book.entries:
+            entry.locked = False
+            entry.last_value = None
+        self._reload_book_table()
+        self._update_attach_state()
+        self.log("已脱离进程")
+
+    def _update_attach_state(self) -> None:
+        attached = self.backend.is_attached
+        self.attach_button.setEnabled(not attached)
+        self.detach_button.setEnabled(attached)
+        self.first_scan_button.setEnabled(attached)
+        for button in (self.exact_button, self.increased_button, self.decreased_button, self.unchanged_button):
+            button.setEnabled(attached)
+        self.process_info.setText(f"已附加：{self.backend.describe()}" if attached else "未附加进程")
+        if attached:
+            self.scan_status.setText("请先首次扫描；之后回游戏改变数值再点「变大 / 变小 / 未变化」")
+            self.setWindowTitle(f"游戏数据修改器（单机版） - {self.backend.describe()}")
+        else:
+            self.scan_status.setText("等待附加进程")
+            self.setWindowTitle("游戏数据修改器（单机版）")
+        self._refresh_status_bar()
+
+    # ================================================================== 扫描
+    def _selected_value_type(self) -> ValueType:
+        return ValueType(self.type_combo.currentData())
+
+    def _parse_value_for_type(self, text: str, value_type: ValueType):
+        result = parse_for_type(text, value_type)
+        if result.value is None:
+            return None
+        try:
+            return value_type.coerce(result.value)
+        except ValueError:
+            return None
+
+    def start_first_scan(self) -> None:
+        if not self.backend.is_attached:
+            QMessageBox.information(self, "提示", "请先附加目标进程")
+            return
+        if self._scanning:
+            return
+        value_type = self._selected_value_type()
+        text = self.first_value_edit.text().strip()
+        if not text:
+            QMessageBox.information(self, "提示", "请输入首次扫描值，或用框选取词自动填入")
+            return
+        value = self._parse_value_for_type(text, value_type)
+        if value is None:
+            QMessageBox.warning(self, "数值无效", f"「{text}」无法解析为 {value_type.label}")
+            return
+
+        scanner = Scanner(
+            self.backend,
+            value_type,
+            chunk_size=2 * 1024 * 1024,
+            max_threads=4,
+            max_results=100_000,
+        )
+        self.scanner = scanner
+        self._start_scan_worker(scanner, ScanMode.EXACT, value, first=True)
+        self.log(f"开始首次扫描：{value_type.label} = {value}")
+
+    def start_rescan(self, mode: ScanMode) -> None:
+        if not self.backend.is_attached:
+            QMessageBox.information(self, "提示", "请先附加目标进程")
+            return
+        if self._scanning:
+            return
+        if not self.scanner or not self.scanner.results:
+            QMessageBox.information(self, "提示", "还没有扫描结果，请先执行首次扫描")
+            return
+        value_type = self._selected_value_type()
+        if value_type is not self.scanner.value_type:
+            QMessageBox.warning(
+                self,
+                "类型不匹配",
+                f"当前结果来自 {self.scanner.value_type.label} 扫描，请把类型切回后再继续收窄。",
+            )
+            return
+        value = None
+        if mode is ScanMode.EXACT:
+            text = self.rescan_value_edit.text().strip()
+            if not text:
+                QMessageBox.information(self, "提示", "精确值扫描需要填写数值")
+                return
+            value = self._parse_value_for_type(text, value_type)
+            if value is None:
+                QMessageBox.warning(self, "数值无效", f"「{text}」无法解析为 {value_type.label}")
+                return
+        self._start_scan_worker(self.scanner, mode, value, first=False)
+        self.log(f"再次扫描：{mode.label}" + (f" = {value}" if value is not None else ""))
+
+    def _start_scan_worker(self, scanner: Scanner, mode: ScanMode, value, *, first: bool) -> None:
+        worker = ScanWorker(scanner, scanner.value_type, mode, value, self)
+        scanner.set_progress(worker.progress.emit)
+        worker.progress.connect(self._on_scan_progress)
+        worker.completed.connect(self._on_scan_completed)
+        worker.failed.connect(self._on_scan_failed)
+        worker.finished.connect(self._on_scan_finished)
+        self._scan_worker = worker
+        self._set_scanning(True)
+        worker.start()
+
+    def _set_scanning(self, scanning: bool) -> None:
+        self._scanning = scanning
+        self.cancel_button.setEnabled(scanning)
+        self.first_scan_button.setEnabled(not scanning and self.backend.is_attached)
+        for button in (self.exact_button, self.increased_button, self.decreased_button, self.unchanged_button):
+            button.setEnabled(not scanning and self.backend.is_attached)
+        self.progress.setValue(0 if scanning else self.progress.value())
+        if scanning:
+            self.scan_status.setText("正在扫描…")
+
+    def _on_scan_progress(self, progress) -> None:
+        self.progress.setValue(progress.percent)
+        self.scan_status.setText(
+            f"{'扫描中' if progress.scanning else '完成'}：已扫描 {format_bytes(progress.scanned)} / "
+            f"{format_bytes(progress.total)}，命中 {progress.found} 个"
+        )
+
+    def _on_scan_completed(self, results: list, limit: bool) -> None:
+        self._fill_result_table(results)
+        self.progress.setValue(100)
+        self.scan_status.setText(f"扫描完成：{len(results)} 个候选地址")
+        self.log(f"扫描完成，候选地址 {len(results)} 个")
+        if not results:
+            self.scan_status.setText("未找到匹配值：可换数值类型重试，或该数值经过加密")
+            self.log(
+                "未找到匹配值：请确认数值类型（金币常见 int32，血量常见 float/double）；"
+                "加密数值或指针链请用「手动地址 / 偏移链」入口"
+            )
+        if self.scanner and self.scanner.last_cancelled:
+            self.log("扫描已取消（保留已扫描到的部分结果）")
+        if limit:
+            self.log("注意：结果数量达到上限，已提前停止；建议用更精确的初始数值")
+
+    def _on_scan_failed(self, message: str) -> None:
+        self.scan_status.setText(f"扫描失败：{message}")
+        self.log(f"扫描失败：{message}")
+        if "取消" not in message:
+            QMessageBox.warning(self, "扫描失败", message)
+
+    def _on_scan_finished(self) -> None:
+        self._set_scanning(False)
+        worker = self._scan_worker
+        self._scan_worker = None
+        if worker:
+            worker.deleteLater()
+
+    def cancel_scan(self) -> None:
+        if self.scanner and self._scanning:
+            self.scanner.cancel()
+            self.log("已请求取消扫描")
+
+    def _fill_result_table(self, results: list) -> None:
+        table = self.result_table
+        table.setRowCount(0)
+        shown = results[:RESULT_DISPLAY_LIMIT]
+        table.setRowCount(len(shown))
+        for row, result in enumerate(shown):
+            table.setItem(row, 0, QTableWidgetItem(format_address(result.address)))
+            table.setItem(row, 1, QTableWidgetItem(result.value_type.label))
+            table.setItem(row, 2, QTableWidgetItem(result.display_value()))
+        total = len(results)
+        if total > len(shown):
+            self.result_label.setText(f"结果 {total} 个（仅显示前 {len(shown)} 个）")
+        else:
+            self.result_label.setText(f"结果 {total} 个")
+
+    def _clear_result_table(self) -> None:
+        self.result_table.setRowCount(0)
+        self.result_label.setText("尚无结果")
+        self.progress.setValue(0)
+
+    def clear_scan_results(self) -> None:
+        if self._scanning:
+            self.cancel_scan()
+        self.scanner = None
+        self._clear_result_table()
+        self.scan_status.setText("扫描结果已清空")
+        self.log("已清空扫描结果")
+
+    def refresh_result_values(self) -> None:
+        if not self.backend.is_attached or not self.scanner or not self.scanner.results:
+            return
+        if self._scanning:
+            return
+        results = self.scanner.results
+        type_ = self.scanner.value_type
+        count = min(len(results), RESULT_DISPLAY_LIMIT, VALUE_REFRESH_LIMIT)
+        errors = 0
+        for row in range(count):
+            result = results[row]
+            try:
+                value = read_value(self.backend, result.address, type_)
+                text = type_.format_value(value)
+            except Exception:
+                text = "读取失败"
+                errors += 1
+            item = self.result_table.item(row, 2)
+            if item is not None:
+                item.setText(text)
+        if errors:
+            self.log(f"刷新结果值时 {errors} 个地址读取失败（进程可能已退出或内存被释放）")
+
+    def add_result_to_book(self) -> None:
+        if not self.scanner or not self.scanner.results:
+            QMessageBox.information(self, "提示", "请先执行扫描")
+            return
+        row = self.result_table.currentRow()
+        if row < 0 or row >= len(self.scanner.results):
+            QMessageBox.information(self, "提示", "请先选中一条扫描结果")
+            return
+        result = self.scanner.results[row]
+        default_name = f"数值{len(self.book) + 1}"
+        name, ok = QInputDialog.getText(self, "加入地址簿", "给这个地址起个名字（如「金币」）：", text=default_name)
+        if not ok:
+            return
+        name = name.strip() or default_name
+        try:
+            entry = self.book.add_from_scan(name, result.address, result.value_type, result.value)
+        except ValueError as exc:
+            QMessageBox.warning(self, "无法添加", str(exc))
+            return
+        entry.lock_value = result.value
+        self._reload_book_table()
+        self.log(f"已加入地址簿：{name} @ {format_address(result.address)}")
+
+    # ================================================================== 地址簿
+    def _reload_book_table(self) -> None:
+        entries = self.book.entries
+        table = self.book_table
+        self._loading_book = True
+        try:
+            table.setRowCount(len(entries))
+            for row, entry in enumerate(entries):
+                name_item = QTableWidgetItem(entry.name)
+                name_item.setData(Qt.UserRole, entry.uid)
+                address_text = entry.chain_text if entry.is_pointer_chain else format_address(entry.address)
+                type_item = QTableWidgetItem(entry.value_type.value)
+                address_item = QTableWidgetItem(address_text)
+                address_item.setToolTip("指针链，需要附加进程解析" if entry.is_pointer_chain else "")
+                value_item = QTableWidgetItem(entry.display_value())
+                lock_item = QTableWidgetItem("已锁定" if entry.locked else "")
+                if entry.locked and entry.lock_value is not None:
+                    lock_item.setToolTip(f"锁定值：{entry.value_type.format_value(entry.lock_value)}")
+                note_item = QTableWidgetItem(entry.last_error or entry.note)
+                note_item.setToolTip(entry.last_error or entry.note)
+                table.setItem(row, 0, name_item)
+                table.setItem(row, 1, type_item)
+                table.setItem(row, 2, address_item)
+                table.setItem(row, 3, value_item)
+                table.setItem(row, 4, lock_item)
+                table.setItem(row, 5, note_item)
+        finally:
+            self._loading_book = False
+
+    def _on_book_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._loading_book or item.column() != 0:
+            return
+        uid = None
+        name_item = self.book_table.item(item.row(), 0)
+        if name_item is not None:
+            uid = name_item.data(Qt.UserRole)
+        entry = self.book.get(uid) if uid else None
+        if entry is None:
+            return
+        new_name = item.text().strip() or entry.name
+        if new_name != entry.name:
+            entry.name = new_name
+            self.log(f"地址簿重命名：{new_name}")
+
+    def _selected_entry(self) -> Optional[AddressEntry]:
+        row = self.book_table.currentRow()
+        if row < 0:
+            return None
+        item = self.book_table.item(row, 0)
+        if item is None:
+            return None
+        return self.book.get(item.data(Qt.UserRole))
+
+    def refresh_book_values(self) -> None:
+        if not self.backend.is_attached:
+            return
+        self.book.refresh(self.backend, self.backend.pointer_size)
+        self._update_book_values()
+
+    def _update_book_values(self) -> None:
+        entries = self.book.entries
+        table = self.book_table
+        if table.rowCount() != len(entries):
+            self._reload_book_table()
+            return
+        self._loading_book = True
+        try:
+            for row, entry in enumerate(entries):
+                value_item = table.item(row, 3)
+                if value_item is not None:
+                    value_item.setText(entry.display_value())
+                lock_item = table.item(row, 4)
+                if lock_item is not None:
+                    lock_item.setText("已锁定" if entry.locked else "")
+                    if entry.locked and entry.lock_value is not None:
+                        lock_item.setToolTip(f"锁定值：{entry.value_type.format_value(entry.lock_value)}")
+                    else:
+                        lock_item.setToolTip("")
+                note_item = table.item(row, 5)
+                if note_item is not None:
+                    note_item.setText(entry.last_error or entry.note)
+                    note_item.setToolTip(entry.last_error or entry.note)
+        finally:
+            self._loading_book = False
+
+    def write_selected_entry(self) -> None:
+        if not self.backend.is_attached:
+            QMessageBox.information(self, "提示", "请先附加进程")
+            return
+        entry = self._selected_entry()
+        if entry is None:
+            QMessageBox.information(self, "提示", "请先在地址簿中选择一项")
+            return
+        text = self.write_value_edit.text().strip()
+        if not text:
+            QMessageBox.information(self, "提示", "请输入要写入的数值")
+            return
+        parsed = parse_for_type(text, entry.value_type)
+        if parsed.value is None:
+            QMessageBox.warning(self, "数值无效", f"「{text}」无法解析为 {entry.value_type.label}")
+            return
+        try:
+            address = entry.target_address(self.backend, self.backend.pointer_size)
+            written = write_value(self.backend, address, entry.value_type, parsed.value)
+        except Exception as exc:
+            QMessageBox.critical(self, "写入失败", str(exc))
+            self.log(f"写入 {entry.name} 失败：{exc}")
+            return
+        entry.last_value = written
+        entry.last_error = ""
+        self._update_book_values()
+        self.log(f"写入成功：{entry.name} @ {format_address(address)} = {entry.value_type.format_value(written)}")
+
+    def lock_selected_entry(self) -> None:
+        entry = self._selected_entry()
+        if entry is None:
+            QMessageBox.information(self, "提示", "请先在地址簿中选择一项")
+            return
+        text = self.write_value_edit.text().strip()
+        value = None
+        if text:
+            parsed = parse_for_type(text, entry.value_type)
+            if parsed.value is None:
+                QMessageBox.warning(self, "数值无效", f"「{text}」无法解析为 {entry.value_type.label}")
+                return
+            value = entry.value_type.coerce(parsed.value)
+        if value is None:
+            if entry.last_value is not None:
+                value = entry.last_value
+            elif self.backend.is_attached:
+                try:
+                    address = entry.target_address(self.backend, self.backend.pointer_size)
+                    value = read_value(self.backend, address, entry.value_type)
+                except Exception as exc:
+                    QMessageBox.critical(self, "无法锁定", str(exc))
+                    return
+        if value is None:
+            QMessageBox.information(self, "提示", "没有可用的锁定值，请先在「新值」里填写")
+            return
+        entry.lock_value = value
+        entry.locked = True
+        entry.last_error = ""
+        self._update_book_values()
+        self.log(f"已锁定：{entry.name} = {entry.value_type.format_value(value)}（每 250ms 写回）")
+
+    def unlock_selected_entry(self) -> None:
+        entry = self._selected_entry()
+        if entry is None:
+            QMessageBox.information(self, "提示", "请先在地址簿中选择一项")
+            return
+        entry.locked = False
+        entry.last_error = ""
+        self._update_book_values()
+        self.log(f"已解锁：{entry.name}")
+
+    def remove_book_entry(self) -> None:
+        entry = self._selected_entry()
+        if entry is None:
+            QMessageBox.information(self, "提示", "请先在地址簿中选择一项")
+            return
+        self.book.remove(entry.uid)
+        self._reload_book_table()
+        self.log(f"已从地址簿删除：{entry.name}")
+
+    def clear_address_book(self) -> None:
+        if len(self.book) == 0:
+            return
+        answer = QMessageBox.question(self, "确认", "确定清空地址簿吗？", QMessageBox.Yes | QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        self.book.clear()
+        self._reload_book_table()
+        self.log("地址簿已清空")
+
+    def add_manual_address(self) -> None:
+        dialog = ManualAddressDialog(self.backend, self._selected_value_type(), self)
+        if dialog.exec() != QDialog.Accepted or dialog.entry is None:
+            return
+        try:
+            entry = self.book.add(dialog.entry)
+        except ValueError as exc:
+            QMessageBox.warning(self, "无法添加", str(exc))
+            return
+        self._reload_book_table()
+        self.refresh_book_values()
+        text = entry.chain_text or format_address(entry.address)
+        self.log(f"手动添加地址：{entry.name} @ {text}")
+
+    # ================================================================== 定时刷新
+    def _on_lock_tick(self) -> None:
+        if not self.backend.is_attached or not any(entry.locked for entry in self.book.entries):
+            return
+        for status in self.lock_manager.tick():
+            if status.ok:
+                self._lock_error_logged.discard(status.uid)
+            elif status.uid not in self._lock_error_logged:
+                self._lock_error_logged.add(status.uid)
+                self.log(f"锁定写回失败：{status.name} - {status.message}")
+        self._update_book_values()
+
+    def _on_refresh_tick(self) -> None:
+        if not self.backend.is_attached:
+            return
+        if not self.book.entries and not (self.scanner and self.scanner.results):
+            return
+        if not self._scanning:
+            self.refresh_book_values()
+            self.refresh_result_values()
+
+    # ================================================================== 取词
+    def _engine_ready(self, engine: OcrEngine) -> bool:
+        try:
+            return engine.available()
+        except Exception:
+            return False
+
+    def _resolved_engine(self) -> Optional[OcrEngine]:
+        """按当前选择解析 OCR 引擎（带缓存，避免反复探测依赖）。"""
+        if self._ocr_engine_cache is not None:
+            return self._ocr_engine_cache
+        key = self.ocr_combo.currentData() if hasattr(self, "ocr_combo") else None
+        try:
+            engine = create_engine(key or None)
+        except Exception:
+            engine = None
+        self._ocr_engine_cache = engine
+        return engine
+
+    def _on_ocr_engine_changed(self, _index: int) -> None:
+        self._ocr_engine_cache = None
+        self._refresh_status_bar()
+
+    def _current_engine(self) -> Optional[OcrEngine]:
+        engine = self._resolved_engine()
+        if engine is None or not self._engine_ready(engine):
+            QMessageBox.warning(
+                self,
+                "OCR 不可用",
+                "没有可用的 OCR 引擎。\n请安装 winsdk（Windows 原生 OCR）或 Tesseract，"
+                "或确认已安装 Pillow 以使用内置数字模板。",
+            )
+            return None
+        return engine
+
+    def start_selection(self) -> None:
+        if self._selector.active:
+            return
+        if not self.backend.is_attached:
+            self.log("提示：当前未附加进程，取词仍可进行，但无法扫描")
+        self.hide()
+        QTimer.singleShot(120, self._selector.start)
+
+    def _on_region_selected(self, rect: QRect) -> None:
+        # 先截图，再把主窗口显示出来，避免主窗口遮挡游戏画面被截进去
+        QTimer.singleShot(120, lambda: self._capture_and_ocr(rect))
+
+    def _on_selection_cancelled(self) -> None:
+        self.show()
+        self.log("已取消框选取词")
+
+    def _capture_and_ocr(self, rect: QRect) -> None:
+        image = capture_rect(rect)
+        self.show()
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if image.isNull():
+            QMessageBox.warning(self, "截图失败", "未能截取所选区域，请重试")
+            return
+        engine = self._current_engine()
+        if engine is None:
+            return
+        value_type = self._selected_value_type()
+        self.capture_button.setEnabled(False)
+        worker = OcrWorker(image, engine, prefer_float=value_type.is_float, parent=self)
+        worker.completed.connect(self._on_ocr_completed)
+        worker.failed.connect(self._on_ocr_failed)
+        worker.finished.connect(self._on_ocr_finished)
+        self._ocr_worker = worker
+        self.statusBar().showMessage("正在识别截图…")
+        worker.start()
+
+    def _on_ocr_completed(self, readout, image) -> None:
+        self.statusBar().clearMessage()
+        value_type = self._selected_value_type()
+        dialog = ConfirmOcrDialog(readout, image, value_type, self)
+        if dialog.exec() != QDialog.Accepted:
+            self.log("已取消 OCR 结果确认")
+            return
+        self.first_value_edit.setText(dialog.value_text)
+        self.log(f"OCR 取词：{readout.text!r} -> {dialog.value_text}")
+        if dialog.wants_scan:
+            self.start_first_scan()
+
+    def _on_ocr_failed(self, message: str) -> None:
+        self.statusBar().clearMessage()
+        self.log(f"OCR 失败：{message}")
+        QMessageBox.warning(self, "OCR 失败", message)
+
+    def _on_ocr_finished(self) -> None:
+        self.capture_button.setEnabled(True)
+        worker = self._ocr_worker
+        self._ocr_worker = None
+        if worker:
+            worker.deleteLater()
+
+    # ================================================================== 状态 / 帮助
+    def _refresh_status_bar(self) -> None:
+        self.status_backend.setText(f"后端：{self.backend.label}")
+        if self.backend.is_attached:
+            self.status_attach.setText(
+                f"已附加：{self.backend.describe()} | 指针 {self.backend.pointer_size} 字节"
+            )
+        else:
+            self.status_attach.setText("未附加进程")
+        engine = self._resolved_engine()
+        if engine is None:
+            self.status_ocr.setText("OCR：未配置")
+        else:
+            suffix = "" if self._engine_ready(engine) else "（不可用）"
+            self.status_ocr.setText(f"OCR：{engine.label}{suffix}")
+
+    def log(self, message: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.log_view.appendPlainText(f"[{stamp}] {message}")
+
+    def inject_demo_values(self) -> None:
+        """模拟后端专用：生成一批可供扫描的内存数据。"""
+        if self.backend.key != "mock" or not self.backend.is_attached:
+            QMessageBox.information(self, "提示", "请先附加模拟进程（mockgame.exe）")
+            return
+        try:
+            process = self.backend.get_process()
+            if not self._demo_loaded:
+                for region in process.regions:
+                    if region.base == 0x10000000:
+                        break
+                else:
+                    self.backend.add_region(0x10000000, 0x20000)
+                self.backend.plant_value(0x10001000, 1234, ValueType.INT32)
+                self.backend.plant_value(0x10001010, 1234, ValueType.INT32)
+                self.backend.plant_value(0x10002000, 99.5, ValueType.FLOAT)
+                self.backend.plant_value(0x10003000, 9876543210, ValueType.INT64)
+                self._demo_loaded = True
+        except Exception as exc:
+            QMessageBox.critical(self, "演示数据失败", str(exc))
+            return
+        self.first_value_edit.setText("1234")
+        self.log("已注入演示数值：int32 1234 @ 0x10001000、0x10001010；float 99.5 @ 0x10002000；int64 9876543210 @ 0x10003000")
+        self.log("可以点「首次扫描」体验扫描与收窄流程（模拟后端不会自动变化，可用「精确值」验证）")
+
+    def show_guide(self) -> None:
+        QMessageBox.information(
+            self,
+            "使用说明",
+            "1) 选择进程并「附加」（建议管理员运行）。\n"
+            "2) 点「框选识别」或按全局热键，拖框选中游戏里的数字，确认后填入首次值。\n"
+            "3) 点「首次扫描」，回游戏让数值变化，再点「变大了 / 变小了 / 未变化」逐步收窄。\n"
+            "4) 双击结果或点「加入地址簿」，命名后可直接写入数值；勾选锁定可定时写回。\n\n"
+            "提示：加密数值、自动指针搜索不在 v1 范围；已知指针链请用「手动地址 / 偏移链」输入。",
+        )
+
+    def show_about(self) -> None:
+        QMessageBox.information(
+            self,
+            "关于 / 合规说明",
+            "游戏数据修改器（单机版）v1.0\n\n"
+            "技术栈：Python 3.11+ / PySide6 / ctypes(Win32) / psutil / OCR。\n"
+            "仅面向单机、离线游戏，不提供绕过反作弊、远程线程注入、联网游戏修改能力。\n"
+            "请自行确认使用场景合法合规，因使用本工具造成的后果由使用者承担。",
+        )
+
+    def closeEvent(self, event) -> None:
+        try:
+            self._save_settings()
+        except Exception:
+            pass
+        if self._hotkey:
+            self._hotkey.stop()
+        try:
+            if self._scan_worker and self._scan_worker.isRunning():
+                if self.scanner:
+                    self.scanner.cancel()
+                self._scan_worker.wait(1500)
+        except RuntimeError:
+            pass
+        try:
+            if self._process_worker and self._process_worker.isRunning():
+                self._process_worker.cancel()
+                self._process_worker.wait(1500)
+        except RuntimeError:
+            pass
+        try:
+            if self._ocr_worker and self._ocr_worker.isRunning():
+                self._ocr_worker.wait(1500)
+        except RuntimeError:
+            pass
+        self.backend.close()
+        super().closeEvent(event)
