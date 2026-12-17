@@ -39,18 +39,28 @@ from .. import __version__
 from ..backend import MemoryBackend
 from ..backend.hotkey import GlobalHotkey, available as hotkey_available, hotkey_display
 from ..core.address_book import AddressBook, AddressEntry, LockManager, read_value, write_value
+from ..core.auto_scan import (
+    AutoScanEngine,
+    AutoScanOutcome,
+    rank_candidates,
+    refine_candidates,
+    suggest_entry_name,
+)
+from ..core.llm import LlmClient
 from ..core.numparse import parse_for_type
 from ..core.pointer import format_address
-from ..core.scanner import ScanMode, Scanner, format_bytes
+from ..core.scanner import ScanMode, Scanner, ScanResult, format_bytes
+from ..core.user_config import config_path, load_config, save_config
 from ..core.value_types import ValueType
 from ..ocr import all_engines, create_engine
 from ..ocr.engines import OcrEngine
 from .capture import capture_rect, qimage_to_pil
 from .crosshair import CrosshairButton, CrosshairPicker
-from .dialogs import ConfirmOcrDialog, ManualAddressDialog
+from .dialogs import CandidateDialog, ConfirmOcrDialog, ManualAddressDialog
 from .process_model import build_process_groups
 from .selector import RegionSelector
-from .workers import OcrWorker, ProcessListWorker, ScanWorker
+from .settings_dialog import SettingsDialog
+from .workers import AutoScanWorker, OcrWorker, ProcessListWorker, ScanWorker
 
 RESULT_DISPLAY_LIMIT = 5000
 VALUE_REFRESH_LIMIT = 300
@@ -70,8 +80,14 @@ class MainWindow(QMainWindow):
         self.book = AddressBook()
         self.lock_manager = LockManager(backend, self.book)
         self.settings = QSettings("TeamTools", "GameMemoryEditor")
+        self.app_config = load_config()
         self.scanner: Optional[Scanner] = None
         self._scan_worker: Optional[ScanWorker] = None
+        self._auto_engine: Optional[AutoScanEngine] = None
+        self._auto_worker: Optional[AutoScanWorker] = None
+        self._auto_outcome: Optional[AutoScanOutcome] = None
+        self._last_ocr_text = ""
+        self._attached_window_title = ""
         self._process_worker: Optional[ProcessListWorker] = None
         self._ocr_worker: Optional[OcrWorker] = None
         self._hotkey: Optional[GlobalHotkey] = None
@@ -286,6 +302,18 @@ class MainWindow(QMainWindow):
         layout.addLayout(row)
 
         row = QHBoxLayout()
+        self.auto_scan_button = QPushButton("自动定位（多类型）")
+        self.auto_scan_button.setToolTip("按设置里的类型顺序依次精确扫描，命中进入合理区间后自动评分")
+        self.auto_scan_button.clicked.connect(self.start_auto_scan_from_input)
+        row.addWidget(self.auto_scan_button)
+        self.continue_narrow_button = QPushButton("继续收窄（自动）")
+        self.continue_narrow_button.setToolTip("回游戏改变数值后点这里：自动重读候选并收窄")
+        self.continue_narrow_button.setEnabled(False)
+        self.continue_narrow_button.clicked.connect(self.continue_auto_narrow)
+        row.addWidget(self.continue_narrow_button)
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
         row.addWidget(QLabel("再次扫描"))
         self.rescan_value_edit = QLineEdit()
         self.rescan_value_edit.setPlaceholderText("精确值（可留空）")
@@ -443,6 +471,9 @@ class MainWindow(QMainWindow):
         refresh_action.setShortcut(QKeySequence("F5"))
         refresh_action.triggered.connect(self.refresh_processes)
         tools.addAction(refresh_action)
+        settings_action = QAction("设置（自动扫描 / AI 辅助）…", self)
+        settings_action.triggered.connect(self.open_settings)
+        tools.addAction(settings_action)
         manual_action = QAction("手动地址 / 偏移链…", self)
         manual_action.triggered.connect(self.add_manual_address)
         tools.addAction(manual_action)
@@ -613,6 +644,17 @@ class MainWindow(QMainWindow):
         value = item.data(0, Qt.UserRole)
         return int(value) if value else None
 
+    def _window_title_for_pid(self, pid: int) -> str:
+        """从进程树里取该 PID 对应的窗口标题（用于 AI 摘要，不含内存内容）。"""
+        tree = self.process_tree
+        for index in range(tree.topLevelItemCount()):
+            group = tree.topLevelItem(index)
+            for child_index in range(group.childCount()):
+                child = group.child(child_index)
+                if int(child.data(0, Qt.UserRole) or 0) == int(pid):
+                    return child.text(0)
+        return ""
+
     def attach_selected(self) -> None:
         pid = self._selected_pid()
         if pid is None:
@@ -620,7 +662,7 @@ class MainWindow(QMainWindow):
             return
         self.attach_pid(pid)
 
-    def attach_pid(self, pid: int) -> bool:
+    def attach_pid(self, pid: int, window_title: str = "") -> bool:
         """附加前先做可访问性预检，失败时按「权限 / 位数 / 受保护」给出具体原因。"""
         if self._scanning:
             QMessageBox.information(self, "提示", "扫描进行中，请先取消扫描")
@@ -643,6 +685,8 @@ class MainWindow(QMainWindow):
             self.log(f"附加 PID {pid} 失败：{exc}")
             return False
         self.scanner = None
+        self._auto_outcome = None
+        self._attached_window_title = window_title or self._window_title_for_pid(int(pid))
         self._clear_result_table()
         if len(self.book) > 0:
             self.book.clear()
@@ -695,7 +739,7 @@ class MainWindow(QMainWindow):
             f"准星命中窗口：{window.display_title} → {window.process_name}"
             f"（PID {window.pid}，{window.arch_label}）"
         )
-        self.attach_pid(window.pid)
+        self.attach_pid(window.pid, window.display_title)
         return window.pid
 
     def detach_process(self) -> None:
@@ -703,6 +747,8 @@ class MainWindow(QMainWindow):
             self.cancel_scan()
         self.backend.detach()
         self.scanner = None
+        self._auto_outcome = None
+        self._attached_window_title = ""
         self._clear_result_table()
         for entry in self.book.entries:
             entry.locked = False
@@ -716,11 +762,15 @@ class MainWindow(QMainWindow):
         self.attach_button.setEnabled(not attached)
         self.detach_button.setEnabled(attached)
         self.first_scan_button.setEnabled(attached)
+        self.auto_scan_button.setEnabled(attached)
+        self.continue_narrow_button.setEnabled(
+            attached and self._auto_outcome is not None and bool(self._auto_outcome.candidates)
+        )
         for button in (self.exact_button, self.increased_button, self.decreased_button, self.unchanged_button):
             button.setEnabled(attached)
         self.process_info.setText(f"已附加：{self.backend.describe()}" if attached else "未附加进程")
         if attached:
-            self.scan_status.setText("请先首次扫描；之后回游戏改变数值再点「变大 / 变小 / 未变化」")
+            self.scan_status.setText("可框选识别后「自动定位」，或手动填值后用「首次扫描」")
             self.setWindowTitle(f"游戏数据修改器（单机版） - {self.backend.describe()}")
         else:
             self.scan_status.setText("等待附加进程")
@@ -811,9 +861,17 @@ class MainWindow(QMainWindow):
     def _set_scanning(self, scanning: bool) -> None:
         self._scanning = scanning
         self.cancel_button.setEnabled(scanning)
-        self.first_scan_button.setEnabled(not scanning and self.backend.is_attached)
+        attached = self.backend.is_attached
+        self.first_scan_button.setEnabled(not scanning and attached)
+        self.auto_scan_button.setEnabled(not scanning and attached)
+        self.continue_narrow_button.setEnabled(
+            not scanning
+            and attached
+            and self._auto_outcome is not None
+            and bool(self._auto_outcome.candidates)
+        )
         for button in (self.exact_button, self.increased_button, self.decreased_button, self.unchanged_button):
-            button.setEnabled(not scanning and self.backend.is_attached)
+            button.setEnabled(not scanning and attached)
         self.progress.setValue(0 if scanning else self.progress.value())
         if scanning:
             self.scan_status.setText("正在扫描…")
@@ -855,9 +913,215 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
 
     def cancel_scan(self) -> None:
+        if self._auto_worker is not None and self._auto_worker.isRunning():
+            self._auto_worker.cancel()
+            self.log("已请求取消自动定位")
+            return
         if self.scanner and self._scanning:
             self.scanner.cancel()
             self.log("已请求取消扫描")
+
+    # ================================================================== 自动定位
+    def open_settings(self) -> None:
+        dialog = SettingsDialog(self.app_config, config_path(), self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        config = dialog.result_config
+        if config is None:
+            return
+        self.app_config = config
+        try:
+            path = save_config(config)
+            self.log(f"设置已保存：{path}（API Key 为明文，请勿分享该文件）")
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失败", str(exc))
+            self.log(f"保存设置失败：{exc}")
+
+    def _make_llm_client(self) -> Optional[LlmClient]:
+        llm = self.app_config.llm
+        if not llm.enabled:
+            return None
+        if not llm.ready():
+            self.log("AI 辅助已启用但 Base URL / 模型为空，本次使用规则排序")
+            return None
+        self.log("AI 辅助已启用：只发送进程名、窗口标题、OCR 文本和候选摘要，不发送内存原文")
+        return LlmClient(llm)
+
+    def start_auto_scan_from_input(self) -> None:
+        text = self.first_value_edit.text().strip()
+        if not text:
+            QMessageBox.information(self, "提示", "请先框选取词，或在「首次值」里填写数值")
+            return
+        parsed = parse_for_type(text, ValueType.DOUBLE)
+        if parsed.value is None:
+            QMessageBox.warning(self, "数值无效", f"「{text}」无法解析为数值")
+            return
+        self.start_auto_scan(parsed.value, ocr_text=self._last_ocr_text)
+
+    def start_auto_scan(self, value, *, ocr_text: str = "") -> None:
+        if not self.backend.is_attached:
+            QMessageBox.information(self, "提示", "请先附加目标进程")
+            return
+        if self._scanning:
+            QMessageBox.information(self, "提示", "扫描进行中，请先取消")
+            return
+        engine = AutoScanEngine(self.backend, self.app_config.auto_config())
+        process = self.backend.process
+        worker = AutoScanWorker(
+            engine,
+            value,
+            ocr_text=ocr_text,
+            process_name=process.name if process else "",
+            window_title=self._attached_window_title,
+            llm_client=self._make_llm_client(),
+            parent=self,
+        )
+        engine.set_progress(worker.progress.emit)
+        worker.progress.connect(self._on_auto_progress, Qt.QueuedConnection)
+        worker.completed.connect(self._on_auto_scan_completed, Qt.QueuedConnection)
+        worker.failed.connect(self._on_auto_scan_failed, Qt.QueuedConnection)
+        worker.finished.connect(self._on_auto_worker_finished, Qt.QueuedConnection)
+        self._auto_engine = engine
+        self._auto_worker = worker
+        self._auto_outcome = None
+        self._last_ocr_text = ocr_text
+        self._update_attach_state()
+        self._set_scanning(True)
+        self.scan_status.setText("自动定位：准备扫描…")
+        order = " → ".join(value_type.value for value_type in self.app_config.value_types())
+        self.log(f"开始自动定位：原始值 {value}，类型顺序 {order}")
+        worker.start()
+
+    def _on_auto_progress(self, progress) -> None:
+        self.progress.setValue(progress.percent)
+        self.scan_status.setText(progress.message)
+
+    def _on_auto_scan_failed(self, message: str) -> None:
+        self.scan_status.setText(f"自动定位失败：{message}")
+        self.log(f"自动定位失败：{message}")
+        QMessageBox.warning(self, "自动定位失败", message)
+
+    def _on_auto_worker_finished(self) -> None:
+        self._set_scanning(False)
+        worker = self._auto_worker
+        engine = self._auto_engine
+        self._auto_worker = None
+        self._auto_engine = None
+        if engine is not None and engine.cancelled:
+            self.scan_status.setText("自动定位已取消")
+            self.log("自动定位已取消")
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_auto_scan_completed(self, outcome: AutoScanOutcome) -> None:
+        self.progress.setValue(100)
+        counts = "；".join(f"{value_type.value} {count}" for value_type, count in outcome.type_counts)
+        used = outcome.used_type.value if outcome.used_type else "无"
+        self.log(f"自动定位完成：{counts}｜采用 {used}")
+        for note in outcome.notes:
+            self.log(note)
+        if outcome.llm is not None:
+            self.log(outcome.llm.describe())
+        elif outcome.llm_error:
+            self.log(f"AI 建议不可用（已按规则排序）：{outcome.llm_error}")
+        if not outcome.candidates:
+            self._auto_outcome = None
+            self._update_attach_state()
+            self.scan_status.setText("自动定位：没有候选地址")
+            QMessageBox.information(
+                self,
+                "没有候选",
+                "没有找到匹配的地址。\n可能数值经过加密 / 缩放，或类型不在自动扫描范围内；"
+                "可以换用「手动地址 / 偏移链」或调整设置里的类型。",
+            )
+            return
+        self._auto_outcome = outcome
+        self._update_attach_state()
+        self.scan_status.setText(f"自动定位完成：{outcome.total_found} 个候选，已按评分排序")
+        self._show_candidates(outcome)
+
+    def _show_candidates(self, outcome: AutoScanOutcome) -> None:
+        fallback = f"数值{len(self.book) + 1}"
+        default_name = suggest_entry_name(outcome.ocr_text or self._last_ocr_text, fallback)
+        dialog = CandidateDialog(outcome, default_name, outcome.ocr_text, self)
+        if dialog.exec() != QDialog.Accepted:
+            self.log("已取消自动定位结果")
+            return
+        if dialog.wants_narrow:
+            QMessageBox.information(
+                self,
+                "继续收窄",
+                "请回到游戏改变这个数值（例如捡金币），然后点主界面的「继续收窄（自动）」。",
+            )
+            self.log("已进入收窄等待：回游戏改变数值后点「继续收窄（自动）」")
+            return
+        candidate = dialog.selected_candidate()
+        if candidate is None:
+            return
+        try:
+            entry = self.book.add_from_scan(
+                dialog.entry_name,
+                candidate.address,
+                candidate.value_type,
+                candidate.value,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "无法添加", str(exc))
+            return
+        entry.note = (
+            f"OCR：{outcome.ocr_text or '（无）'}；原始值：{outcome.value}；"
+            f"候选当前值：{candidate.value}；评分：{candidate.score}（{candidate.reason_text()}）"
+        )
+        entry.lock_value = candidate.value
+        self._reload_book_table()
+        self.refresh_book_values()
+        self.log(
+            f"已写入地址簿：{entry.name} @ {candidate.hex_address}"
+            f"（{candidate.value_type.value} = {candidate.display_value()}，评分 {candidate.score}）"
+        )
+
+    def continue_auto_narrow(self) -> None:
+        if not self.backend.is_attached:
+            QMessageBox.information(self, "提示", "请先附加目标进程")
+            return
+        if self._scanning:
+            return
+        outcome = self._auto_outcome
+        if outcome is None or not outcome.candidates:
+            QMessageBox.information(self, "提示", "还没有自动定位候选，请先执行一次自动定位")
+            return
+        refined = refine_candidates(self.backend, outcome.candidates, sample_delay=0.01)
+        if not refined.kept:
+            self.log(f"继续收窄失败：{refined.message}")
+            QMessageBox.information(
+                self,
+                "未检测到变化",
+                refined.message or "候选值没有变化，请回游戏改变数值后再试",
+            )
+            return
+        results = [
+            ScanResult(address=item.address, value=item.value, value_type=item.value_type)
+            for item in refined.kept
+        ]
+        config = self.app_config.auto_config()
+        ranked = rank_candidates(self.backend, results, config)
+        updated = AutoScanOutcome(
+            value=outcome.value,
+            used_type=outcome.used_type,
+            candidates=ranked[: config.display_limit],
+            total_found=len(refined.kept),
+            type_counts=[(outcome.used_type, len(refined.kept))] if outcome.used_type else [],
+            oversized=len(refined.kept) > config.stop_threshold,
+            notes=[f"继续收窄：保留 {len(refined.kept)} 个变化地址（原 {len(outcome.candidates)} 个）"],
+            ocr_text=outcome.ocr_text or self._last_ocr_text,
+            llm=outcome.llm,
+            llm_error=outcome.llm_error,
+        )
+        self._auto_outcome = updated
+        self._update_attach_state()
+        self.scan_status.setText(f"继续收窄：剩 {len(refined.kept)} 个候选")
+        self.log(f"继续收窄：{refined.changed} 个变化，{refined.unchanged} 个未变，{refined.failed} 个读取失败")
+        self._show_candidates(updated)
 
     def _fill_result_table(self, results: list) -> None:
         table = self.result_table
@@ -1247,7 +1511,15 @@ class MainWindow(QMainWindow):
             self.log("已取消 OCR 结果确认")
             return
         self.first_value_edit.setText(dialog.value_text)
+        self._last_ocr_text = readout.text or ""
         self.log(f"OCR 取词：{readout.text!r} -> {dialog.value_text}")
+        if getattr(dialog, "wants_auto", False):
+            parsed = parse_for_type(dialog.value_text, ValueType.DOUBLE)
+            if parsed.value is None:
+                QMessageBox.warning(self, "数值无效", f"「{dialog.value_text}」无法解析为数值")
+                return
+            self.start_auto_scan(parsed.value, ocr_text=readout.text or "")
+            return
         if dialog.wants_scan:
             self.start_first_scan()
 
@@ -1318,9 +1590,12 @@ class MainWindow(QMainWindow):
             self,
             "使用说明",
             "1) 选进程：按住「准星拖拽」按钮拖到游戏窗口上松手，直接附加；也可在列表里选（默认只看有窗口的进程）。\n"
-            "2) 点「框选识别」或按全局热键，拖框选中游戏里的数字，确认后填入首次值。\n"
-            "3) 点「首次扫描」，回游戏让数值变化，再点「变大了 / 变小了 / 未变化」逐步收窄。\n"
-            "4) 双击结果或点「加入地址簿」，命名后可直接写入数值；勾选锁定可定时写回。\n\n"
+            "2) 点「框选识别」或按全局热键，拖框选中游戏里的数字；确认框里点「自动定位地址」，"
+            "工具会按设置的类型顺序依次扫描并给候选评分。\n"
+            "3) 在候选面板里确认 Top1（可改名）→ 写入地址簿；候选太多时回游戏改变数值，"
+            "再点「继续收窄（自动）」。\n"
+            "4) 需要手动收窄时仍可用「首次扫描 / 变大了 / 变小了」；双击结果也可加入地址簿。\n"
+            "5) 「工具 → 设置」可调整自动扫描类型顺序、命中上限，以及可选的 AI 辅助（默认关闭）。\n\n"
             "附加失败会提示具体原因（权限不足 / 位数不匹配 / 受保护进程）。\n"
             "提示：加密数值、自动指针搜索不在当前范围；已知指针链请用「手动地址 / 偏移链」输入。",
         )
@@ -1347,6 +1622,12 @@ class MainWindow(QMainWindow):
                 if self.scanner:
                     self.scanner.cancel()
                 self._scan_worker.wait(5000)
+        except RuntimeError:
+            pass
+        try:
+            if self._auto_worker and self._auto_worker.isRunning():
+                self._auto_worker.cancel()
+                self._auto_worker.wait(5000)
         except RuntimeError:
             pass
         try:

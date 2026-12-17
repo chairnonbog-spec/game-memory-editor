@@ -190,10 +190,27 @@ class MockMemoryBackend(MemoryBackend):
             raise ProcessError("未附加模拟进程")
         return self._processes[target]
 
-    def add_region(self, base: int, size: int, *, readable: bool = True, fill: int = 0, pid: Optional[int] = None) -> MockRegion:
+    def add_region(
+        self,
+        base: int,
+        size: int,
+        *,
+        readable: bool = True,
+        fill: int = 0,
+        pid: Optional[int] = None,
+        protect: int = 0x04,
+        region_type: int = 0x20000,
+    ) -> MockRegion:
         process = self.get_process(pid)
         with self._lock:
-            region = MockRegion(base=base, size=size, data=bytearray([fill]) * size, readable=readable)
+            region = MockRegion(
+                base=base,
+                size=size,
+                data=bytearray([fill]) * size,
+                readable=readable,
+                protect=protect,
+                region_type=region_type,
+            )
             process.regions.append(region)
             process.regions.sort(key=lambda item: item.base)
             return region

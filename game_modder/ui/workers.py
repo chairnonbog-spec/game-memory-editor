@@ -39,6 +39,51 @@ class ProcessListWorker(QThread):
             self.loaded.emit(windows, processes)
 
 
+class AutoScanWorker(QThread):
+    """自动定位：多类型扫描 + 评分（可选 LLM），在后台线程执行。"""
+
+    progress = Signal(object)
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        engine,
+        value,
+        *,
+        ocr_text: str = "",
+        process_name: str = "",
+        window_title: str = "",
+        llm_client=None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._engine = engine
+        self._value = value
+        self._ocr_text = ocr_text
+        self._process_name = process_name
+        self._window_title = window_title
+        self._llm_client = llm_client
+
+    def cancel(self) -> None:
+        self._engine.cancel()
+
+    def run(self) -> None:
+        try:
+            outcome = self._engine.run(
+                self._value,
+                ocr_text=self._ocr_text,
+                process_name=self._process_name,
+                window_title=self._window_title,
+                llm_client=self._llm_client,
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        if not outcome.cancelled:
+            self.completed.emit(outcome)
+
+
 class ScanWorker(QThread):
     """执行首次扫描或再次扫描。"""
 

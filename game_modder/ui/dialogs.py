@@ -6,15 +6,19 @@ from typing import Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -37,6 +41,7 @@ class ConfirmOcrDialog(QDialog):
         self.setMinimumWidth(460)
         self._readout = readout
         self.wants_scan = False
+        self.wants_auto = False
 
         layout = QVBoxLayout(self)
         preview = QLabel()
@@ -67,29 +72,36 @@ class ConfirmOcrDialog(QDialog):
         form.addRow(f"首次扫描值（{value_type.label}）", self.value_edit)
         layout.addLayout(form)
 
-        hint = QLabel("确认后将填入「首次值」。若识别有偏差，请手动修正后再扫描。")
+        hint = QLabel(
+            "「自动定位」会依次尝试 int32 → uint32 → int64 → float → double 精确扫描，"
+            "命中进入合理区间后按可写页 / 稳定性 / 邻近同值 / 对齐评分。"
+        )
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#8fa3c8;")
         layout.addWidget(hint)
 
         buttons = QDialogButtonBox()
-        fill_button = QPushButton("仅填入")
+        auto_button = QPushButton("自动定位地址（推荐）")
         scan_button = QPushButton("填入并扫描")
-        scan_button.setDefault(True)
+        fill_button = QPushButton("仅填入")
         cancel_button = QPushButton("取消")
-        buttons.addButton(fill_button, QDialogButtonBox.AcceptRole)
+        auto_button.setDefault(True)
+        buttons.addButton(auto_button, QDialogButtonBox.AcceptRole)
         buttons.addButton(scan_button, QDialogButtonBox.AcceptRole)
+        buttons.addButton(fill_button, QDialogButtonBox.AcceptRole)
         buttons.addButton(cancel_button, QDialogButtonBox.RejectRole)
-        fill_button.clicked.connect(lambda: self._accept(False))
-        scan_button.clicked.connect(lambda: self._accept(True))
+        auto_button.clicked.connect(lambda: self._accept(auto=True))
+        scan_button.clicked.connect(lambda: self._accept(scan=True))
+        fill_button.clicked.connect(lambda: self._accept())
         cancel_button.clicked.connect(self.reject)
         layout.addWidget(buttons)
 
-    def _accept(self, scan: bool) -> None:
+    def _accept(self, scan: bool = False, auto: bool = False) -> None:
         if not self.value_edit.text().strip():
             QMessageBox.warning(self, "提示", "数值不能为空")
             return
         self.wants_scan = scan
+        self.wants_auto = auto
         self.accept()
 
     @property
@@ -212,3 +224,122 @@ class ManualAddressDialog(QDialog):
             offsets=offsets,
         )
         self.accept()
+
+
+class CandidateDialog(QDialog):
+    """自动定位的候选面板：总数、地址、类型、当前值、评分理由，默认选中 Top1。"""
+
+    def __init__(self, outcome, default_name: str, ocr_text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("自动定位：确认候选地址")
+        self.resize(860, 480)
+        self.outcome = outcome
+        self.wants_narrow = False
+        self._default_name = default_name or "数值"
+        candidates = outcome.candidates
+
+        layout = QVBoxLayout(self)
+        used_label = outcome.used_type.label if outcome.used_type else "未知"
+        summary = QLabel(
+            f"原始值 {outcome.value}（{used_label}）；命中 {outcome.total_found} 个，"
+            f"展示前 {len(candidates)} 个（已按评分排序，默认选中 Top1）"
+        )
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+
+        if outcome.oversized:
+            warn = QLabel("候选仍然偏多：可以先用「继续收窄」，或先写入一个再回游戏验证。")
+            warn.setWordWrap(True)
+            warn.setStyleSheet("color:#ffd48a;")
+            layout.addWidget(warn)
+        elif outcome.total_found > 1:
+            hint = QLabel(
+                f"候选仍有 {outcome.total_found} 个：回游戏改变数值后点「继续收窄」，"
+                "自动重读并只保留发生变化的地址。"
+            )
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color:#8fa3c8;")
+            layout.addWidget(hint)
+
+        table = QTableWidget(len(candidates), 5)
+        table.setHorizontalHeaderLabels(["评分", "地址", "类型", "当前值", "评分理由"])
+        table.verticalHeader().setVisible(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        for row, item in enumerate(candidates):
+            table.setItem(row, 0, QTableWidgetItem(str(item.score)))
+            table.setItem(row, 1, QTableWidgetItem(item.hex_address))
+            table.setItem(row, 2, QTableWidgetItem(item.value_type.value))
+            table.setItem(row, 3, QTableWidgetItem(item.display_value()))
+            table.setItem(row, 4, QTableWidgetItem(item.reason_text()))
+        if candidates:
+            table.selectRow(0)
+        table.doubleClicked.connect(lambda _index: self._accept_selected())
+        layout.addWidget(table, 1)
+        self._table = table
+
+        form = QFormLayout()
+        self.name_edit = QLineEdit(self._default_name)
+        form.addRow("地址簿名称", self.name_edit)
+        note_text = ocr_text or outcome.ocr_text or "（无）"
+        note = QLabel(f"备注将记录 OCR 原文「{note_text}」与原始值 {outcome.value}")
+        note.setWordWrap(True)
+        form.addRow("备注", note)
+        layout.addLayout(form)
+
+        if outcome.llm is not None and getattr(outcome.llm, "ok", False):
+            llm_text = outcome.llm.describe()
+            llm_color = "#8fd18f"
+        elif outcome.llm_error:
+            llm_text = f"AI 建议不可用，已按规则排序：{outcome.llm_error}"
+            llm_color = "#ffd48a"
+        else:
+            llm_text = "AI 辅助未启用，当前按规则评分排序。"
+            llm_color = "#8fa3c8"
+        llm_label = QLabel(llm_text)
+        llm_label.setWordWrap(True)
+        llm_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        llm_label.setStyleSheet(f"color:{llm_color};")
+        layout.addWidget(llm_label)
+
+        buttons = QDialogButtonBox()
+        save_button = QPushButton("写入地址簿")
+        narrow_button = QPushButton("继续收窄")
+        cancel_button = QPushButton("取消")
+        save_button.setDefault(True)
+        buttons.addButton(save_button, QDialogButtonBox.AcceptRole)
+        buttons.addButton(narrow_button, QDialogButtonBox.AcceptRole)
+        buttons.addButton(cancel_button, QDialogButtonBox.RejectRole)
+        save_button.clicked.connect(self._accept_selected)
+        narrow_button.clicked.connect(self._accept_narrow)
+        cancel_button.clicked.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _accept_selected(self) -> None:
+        if self.selected_candidate() is None:
+            QMessageBox.information(self, "提示", "请先在候选列表里选择一个地址")
+            return
+        self.wants_narrow = False
+        self.accept()
+
+    def _accept_narrow(self) -> None:
+        self.wants_narrow = True
+        self.accept()
+
+    @property
+    def entry_name(self) -> str:
+        return self.name_edit.text().strip() or self._default_name
+
+    def selected_candidate(self):
+        row = self._table.currentRow()
+        if row < 0 or row >= len(self.outcome.candidates):
+            return None
+        return self.outcome.candidates[row]
