@@ -10,7 +10,17 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ..core.errors import MemoryAccessError, ProcessError
-from .base import MemoryBackend, MemoryRegion, ProcessInfo, filter_processes
+from .base import (
+    AccessCheck,
+    AccessFailure,
+    MemoryBackend,
+    MemoryRegion,
+    ProcessInfo,
+    WindowInfo,
+    arch_label,
+    classify_access_error,
+    filter_processes,
+)
 
 
 @dataclass
@@ -43,21 +53,50 @@ class MockProcess:
     regions: list[MockRegion] = field(default_factory=list)
 
 
+@dataclass
+class MockWindow:
+    """假窗口：rect 为屏幕坐标 (left, top, right, bottom)。"""
+
+    hwnd: int
+    pid: int
+    title: str
+    rect: tuple[int, int, int, int] = (0, 0, 800, 600)
+    visible: bool = True
+
+    def contains(self, x: int, y: int) -> bool:
+        left, top, right, bottom = self.rect
+        return left <= x < right and top <= y < bottom
+
+
 class MockMemoryBackend(MemoryBackend):
     """基于字节数组的假进程内存。"""
 
     key = "mock"
     label = "模拟内存（仅测试）"
 
-    def __init__(self, processes: Optional[list[MockProcess]] = None) -> None:
+    def __init__(
+        self,
+        processes: Optional[list[MockProcess]] = None,
+        windows: Optional[list[MockWindow]] = None,
+    ) -> None:
         super().__init__()
         self._lock = threading.RLock()
         self._processes: dict[int, MockProcess] = {}
+        default_set = processes is None
         for process in processes or default_mock_processes():
             self._processes[process.pid] = process
+        # 只在默认数据下提供假窗口，避免干扰只关心内存的用例
+        self.windows: list[MockWindow] = list(
+            windows if windows is not None else (default_mock_windows() if default_set else [])
+        )
+        self.cursor_pos: tuple[int, int] = (100, 100)
+        self.denied_pids: set[int] = set()
+        self.protected_pids: set[int] = set()
+        self.host_bits = 64
         self.read_calls = 0
         self.write_calls = 0
         self.fail_reads = False
+
 
     # ------------------------------------------------------------------ 进程
     def list_processes(self, name_filter: str = "") -> list[ProcessInfo]:
@@ -69,6 +108,67 @@ class MockMemoryBackend(MemoryBackend):
 
     def add_process(self, process: MockProcess) -> None:
         self._processes[process.pid] = process
+
+    # ------------------------------------------------------------------ 窗口
+    def add_window(self, window: MockWindow) -> None:
+        self.windows.append(window)
+
+    def _window_info(self, window: MockWindow) -> WindowInfo:
+        process = self._processes.get(window.pid)
+        return WindowInfo(
+            hwnd=window.hwnd,
+            title=window.title,
+            pid=window.pid,
+            process_name=process.name if process else "",
+            exe_path=process.exe_path if process else "",
+            arch=process.arch if process else "unknown",
+        )
+
+    def list_windows(self) -> list[WindowInfo]:
+        """只返回可见窗口；隐藏窗口由「显示全部进程」开关兜底。"""
+        return [self._window_info(window) for window in self.windows if window.visible]
+
+    def window_at(self, x: Optional[int] = None, y: Optional[int] = None) -> Optional[WindowInfo]:
+        """按屏幕坐标命中窗口（后加入的视为更靠上层）。"""
+        if x is None or y is None:
+            x, y = self.cursor_pos
+        for window in reversed(self.windows):
+            if window.visible and window.contains(int(x), int(y)):
+                return self._window_info(window)
+        return None
+
+    def preflight(self, pid: int) -> AccessCheck:
+        """模拟 OpenProcess 预检：支持 denied / protected / 32 位宿主不匹配三种失败。"""
+        process = self._processes.get(int(pid))
+        if process is None:
+            return classify_access_error(87, process_name="")
+        if int(pid) in self.protected_pids:
+            return AccessCheck(
+                ok=False,
+                failure=AccessFailure.PROTECTED,
+                message=(
+                    f"受保护进程：「{process.name}」属于系统保护 / PPL 进程，"
+                    "即使管理员权限也无法读写内存，请换一个目标。"
+                ),
+                arch=process.arch,
+            )
+        if int(pid) in self.denied_pids:
+            return AccessCheck(
+                ok=False,
+                failure=AccessFailure.PERMISSION,
+                message=(
+                    f"权限不足：打开「{process.name}」被拒绝（错误码 5）。"
+                    "请右键以管理员身份运行本工具。"
+                ),
+                arch=process.arch,
+            )
+        if self.host_bits < 64 and process.arch in ("x64", "arm64"):
+            return classify_access_error(0, process.arch, process.name, self.host_bits)
+        return AccessCheck(
+            ok=True,
+            message=f"可读写「{process.name}」（{arch_label(process.arch)}）",
+            arch=process.arch,
+        )
 
     def attach(self, pid: int) -> ProcessInfo:
         process = self._processes.get(pid)
@@ -154,8 +254,20 @@ class MockMemoryBackend(MemoryBackend):
 
 
 def default_mock_processes() -> list[MockProcess]:
-    """两个演示进程，便于界面在非 Windows 环境下展示。"""
+    """演示进程：同一 exe 的两个实例 + 一个 32 位进程 + 一个没有窗口的实例。"""
     return [
         MockProcess(pid=4242, name="mockgame.exe", arch="x64", exe_path=r"C:\Games\MockGame\mockgame.exe"),
+        MockProcess(pid=4243, name="mockgame.exe", arch="x64", exe_path=r"C:\Games\MockGame\mockgame.exe"),
+        MockProcess(pid=4244, name="mockgame.exe", arch="x64", exe_path=r"C:\Games\MockGame\mockgame.exe"),
         MockProcess(pid=5150, name="mockgame32.exe", arch="x86", exe_path=r"C:\Games\MockGame32\mockgame32.exe"),
+    ]
+
+
+def default_mock_windows() -> list[MockWindow]:
+    """假窗口：三个可见窗口 + 一个隐藏窗口，覆盖过滤与同名分组场景。"""
+    return [
+        MockWindow(hwnd=1001, pid=4242, title="Mock Game - 主窗口", rect=(0, 0, 800, 600)),
+        MockWindow(hwnd=1002, pid=4243, title="Mock Game - 小号", rect=(900, 0, 1600, 500)),
+        MockWindow(hwnd=1003, pid=5150, title="Mock Game 32 - 窗口", rect=(1700, 0, 2300, 400)),
+        MockWindow(hwnd=1004, pid=4244, title="隐藏的启动画面", rect=(0, 700, 400, 1000), visible=False),
     ]

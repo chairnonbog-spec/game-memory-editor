@@ -9,6 +9,8 @@ from PySide6.QtCore import QObject, QRect, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -27,10 +29,13 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from .. import __version__
 from ..backend import MemoryBackend
 from ..backend.hotkey import GlobalHotkey, available as hotkey_available, hotkey_display
 from ..core.address_book import AddressBook, AddressEntry, LockManager, read_value, write_value
@@ -40,8 +45,10 @@ from ..core.scanner import ScanMode, Scanner, format_bytes
 from ..core.value_types import ValueType
 from ..ocr import all_engines, create_engine
 from ..ocr.engines import OcrEngine
-from .capture import capture_rect
+from .capture import capture_rect, qimage_to_pil
+from .crosshair import CrosshairButton, CrosshairPicker
 from .dialogs import ConfirmOcrDialog, ManualAddressDialog
+from .process_model import build_process_groups
 from .selector import RegionSelector
 from .workers import OcrWorker, ProcessListWorker, ScanWorker
 
@@ -56,9 +63,10 @@ class HotkeyBridge(QObject):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, backend: MemoryBackend, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, backend: MemoryBackend, parent: Optional[QWidget] = None, diagnostics=None) -> None:
         super().__init__(parent)
         self.backend = backend
+        self.diagnostics = diagnostics
         self.book = AddressBook()
         self.lock_manager = LockManager(backend, self.book)
         self.settings = QSettings("TeamTools", "GameMemoryEditor")
@@ -78,12 +86,20 @@ class MainWindow(QMainWindow):
         self._selector.selected.connect(self._on_region_selected)
         self._selector.cancelled.connect(self._on_selection_cancelled)
 
+        self._crosshair = CrosshairPicker(self)
+        self._crosshair.picked.connect(self._on_crosshair_picked, Qt.QueuedConnection)
+        self._crosshair.cancelled.connect(self._on_crosshair_cancelled, Qt.QueuedConnection)
+        self._windows: list = []
+        self._processes: list = []
+
         self._build_ui()
         self._build_menu()
         self._load_settings()
         self._setup_timers()
         self._setup_hotkey()
         self._update_attach_state()
+        engine = self._resolved_engine()
+        self.log(f"OCR 引擎：{engine.label if engine else '未配置'}")
         self.refresh_processes()
 
     # ================================================================== 构建界面
@@ -154,9 +170,19 @@ class MainWindow(QMainWindow):
         group = QGroupBox("1. 选择进程")
         layout = QVBoxLayout(group)
 
+        self.crosshair_button = CrosshairButton("按住准星，拖到游戏窗口上松手 → 直接附加")
+        self.crosshair_button.setMinimumHeight(34)
+        self.crosshair_button.dragStarted.connect(self.start_crosshair_pick)
+        layout.addWidget(self.crosshair_button)
+
+        crosshair_hint = QLabel("主要入口：准星落在哪个窗口，就附加它所属的进程；Esc 取消。下面的列表是备选。")
+        crosshair_hint.setWordWrap(True)
+        crosshair_hint.setStyleSheet("color:#6f7f99;")
+        layout.addWidget(crosshair_hint)
+
         row = QHBoxLayout()
         self.process_filter = QLineEdit()
-        self.process_filter.setPlaceholderText("按进程名过滤，例如 game.exe")
+        self.process_filter.setPlaceholderText("过滤窗口标题 / 进程名 / exe 路径")
         self.process_filter.setClearButtonEnabled(True)
         self.process_filter.textChanged.connect(self._on_filter_changed)
         row.addWidget(self.process_filter, 1)
@@ -165,26 +191,40 @@ class MainWindow(QMainWindow):
         row.addWidget(self.refresh_button)
         layout.addLayout(row)
 
-        self.process_table = self._make_table(["PID", "进程名", "架构"])
-        self.process_table.setMinimumHeight(88)
-        header = self.process_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.process_table.itemDoubleClicked.connect(lambda _: self.attach_selected())
-        layout.addWidget(self.process_table, 1)
+        self.process_tree = QTreeWidget()
+        self.process_tree.setColumnCount(5)
+        self.process_tree.setHeaderLabels(["窗口标题", "进程名", "架构", "PID", "exe 路径"])
+        self.process_tree.setRootIsDecorated(True)
+        self.process_tree.setAlternatingRowColors(True)
+        self.process_tree.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.process_tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.process_tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.process_tree.setMinimumHeight(150)
+        header = self.process_tree.header()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        for column in (1, 2, 3):
+            header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        self.process_tree.itemDoubleClicked.connect(lambda *_: self.attach_selected())
+        layout.addWidget(self.process_tree, 1)
 
         row = QHBoxLayout()
+        self.show_all_check = QCheckBox("显示全部进程（含无窗口）")
+        self.show_all_check.setToolTip("默认只看有可见窗口的进程，避免列表里全是后台服务")
+        self.show_all_check.toggled.connect(lambda _checked: self.refresh_processes())
+        row.addWidget(self.show_all_check, 1)
         self.attach_button = QPushButton("附加")
         self.attach_button.clicked.connect(self.attach_selected)
         self.detach_button = QPushButton("脱离")
         self.detach_button.clicked.connect(self.detach_process)
-        self.process_info = QLabel("未附加进程")
-        self.process_info.setStyleSheet("color:#8fa3c8;")
         row.addWidget(self.attach_button)
         row.addWidget(self.detach_button)
-        row.addWidget(self.process_info, 1)
         layout.addLayout(row)
+
+        self.process_info = QLabel("未附加进程")
+        self.process_info.setStyleSheet("color:#8fa3c8;")
+        self.process_info.setWordWrap(True)
+        layout.addWidget(self.process_info)
         return group
 
     def _build_capture_group(self) -> QGroupBox:
@@ -462,11 +502,6 @@ class MainWindow(QMainWindow):
         self.refresh_timer.timeout.connect(self._on_refresh_tick)
         self.refresh_timer.start()
 
-        self.filter_timer = QTimer(self)
-        self.filter_timer.setSingleShot(True)
-        self.filter_timer.setInterval(280)
-        self.filter_timer.timeout.connect(self.refresh_processes)
-
     def _setup_hotkey(self) -> None:
         self._shortcut = QShortcut(QKeySequence("Alt+O"), self)
         self._shortcut.activated.connect(self.start_selection)
@@ -499,15 +534,16 @@ class MainWindow(QMainWindow):
 
     # ================================================================== 进程
     def _on_filter_changed(self, _text: str) -> None:
-        self.filter_timer.start()
+        # 过滤是纯本地逻辑，直接重建树，避免每次输入都重新枚举进程
+        self._rebuild_process_tree()
 
     def refresh_processes(self) -> None:
         if self._process_worker and self._process_worker.isRunning():
             self._process_worker.cancel()
-        worker = ProcessListWorker(self.backend, self.process_filter.text().strip(), self)
-        worker.loaded.connect(self._on_processes_loaded)
-        worker.failed.connect(self._on_processes_failed)
-        worker.finished.connect(lambda item=worker: self._on_process_worker_finished(item))
+        worker = ProcessListWorker(self.backend, self.show_all_check.isChecked(), self)
+        worker.loaded.connect(self._on_processes_loaded, Qt.QueuedConnection)
+        worker.failed.connect(self._on_processes_failed, Qt.QueuedConnection)
+        worker.finished.connect(lambda item=worker: self._on_process_worker_finished(item), Qt.QueuedConnection)
         self._process_worker = worker
         self.refresh_button.setEnabled(False)
         worker.start()
@@ -517,45 +553,95 @@ class MainWindow(QMainWindow):
             self._process_worker = None
         worker.deleteLater()
 
-    def _on_processes_loaded(self, processes: list) -> None:
+    def _on_processes_loaded(self, windows: list, processes: list) -> None:
         self.refresh_button.setEnabled(True)
-        table = self.process_table
-        table.setRowCount(len(processes))
-        for row, info in enumerate(processes):
-            pid_item = QTableWidgetItem(str(info.pid))
-            pid_item.setData(Qt.UserRole, info.pid)
-            name_item = QTableWidgetItem(info.name)
-            name_item.setToolTip(info.exe_path or info.name)
-            table.setItem(row, 0, pid_item)
-            table.setItem(row, 1, name_item)
-            table.setItem(row, 2, QTableWidgetItem(info.arch_label))
-        self.log(f"进程列表已刷新，共 {len(processes)} 项（过滤：{self.process_filter.text().strip() or '无'}）")
+        self._windows = list(windows)
+        self._processes = list(processes)
+        self._rebuild_process_tree()
+        extra = f"，全部进程 {len(processes)} 个" if self.show_all_check.isChecked() else ""
+        self.log(f"进程列表已刷新：可见窗口 {len(windows)} 个{extra}")
+
+    def _rebuild_process_tree(self) -> None:
+        groups = build_process_groups(
+            self._windows,
+            self._processes,
+            include_all=self.show_all_check.isChecked(),
+            keyword=self.process_filter.text().strip(),
+        )
+        selected = self._selected_pid()
+        tree = self.process_tree
+        tree.setUpdatesEnabled(False)
+        tree.clear()
+        restored = None
+        for group in groups:
+            parent = QTreeWidgetItem(tree)
+            parent.setText(0, group.label)
+            parent.setFirstColumnSpanned(True)
+            parent.setToolTip(0, group.exe_path or group.name)
+            font = parent.font(0)
+            font.setBold(True)
+            parent.setFont(0, font)
+            parent.setExpanded(True)
+            for row in group.rows:
+                child = QTreeWidgetItem(parent)
+                child.setText(0, row.display_title)
+                child.setText(1, row.name)
+                child.setText(2, row.arch_label)
+                child.setText(3, str(row.pid))
+                child.setText(4, row.exe_path)
+                child.setData(0, Qt.UserRole, row.pid)
+                child.setToolTip(0, row.title or row.display_title)
+                child.setToolTip(4, row.exe_path)
+                if row.pid == selected:
+                    restored = child
+        if not groups:
+            placeholder = QTreeWidgetItem(tree)
+            placeholder.setText(0, "没有匹配的窗口：点「刷新」，或勾选「显示全部进程（含无窗口）」")
+            placeholder.setFlags(Qt.NoItemFlags)
+        tree.setUpdatesEnabled(True)
+        if restored is not None:
+            tree.setCurrentItem(restored)
 
     def _on_processes_failed(self, message: str) -> None:
         self.refresh_button.setEnabled(True)
         self.log(f"枚举进程失败：{message}")
 
     def _selected_pid(self) -> Optional[int]:
-        row = self.process_table.currentRow()
-        if row < 0:
+        item = self.process_tree.currentItem()
+        if item is None:
             return None
-        item = self.process_table.item(row, 0)
-        return int(item.data(Qt.UserRole)) if item else None
+        value = item.data(0, Qt.UserRole)
+        return int(value) if value else None
 
     def attach_selected(self) -> None:
         pid = self._selected_pid()
         if pid is None:
-            QMessageBox.information(self, "提示", "请先在进程列表中选择一个进程")
+            QMessageBox.information(self, "提示", "请先在列表里选一个窗口 / 进程，或直接用准星拖到游戏窗口上")
             return
+        self.attach_pid(pid)
+
+    def attach_pid(self, pid: int) -> bool:
+        """附加前先做可访问性预检，失败时按「权限 / 位数 / 受保护」给出具体原因。"""
         if self._scanning:
             QMessageBox.information(self, "提示", "扫描进行中，请先取消扫描")
-            return
+            return False
+        try:
+            check = self.backend.preflight(int(pid))
+        except Exception as exc:
+            QMessageBox.critical(self, "预检失败", f"无法检查 PID {pid} 的可访问性：{exc}")
+            self.log(f"附加 PID {pid} 预检异常：{exc}")
+            return False
+        if not check.ok:
+            title = f"无法附加：{check.failure_label or '预检未通过'}"
+            QMessageBox.critical(self, title, check.message)
+            self.log(f"附加 PID {pid} 预检未通过（{check.failure_label}）：{check.message}")
+            return False
         try:
             info = self.backend.attach(pid)
         except Exception as exc:
             QMessageBox.critical(self, "附加失败", str(exc))
             self.log(f"附加 PID {pid} 失败：{exc}")
-            return
+            return False
         self.scanner = None
         self._clear_result_table()
         if len(self.book) > 0:
@@ -567,6 +653,50 @@ class MainWindow(QMainWindow):
         if self.backend.key == "mock":
             self.log("模拟后端：可从「工具 → 演示：注入示例数值」生成内存数据")
         self.refresh_book_values()
+        return True
+
+    # ================================================================== 准星拾取
+    def start_crosshair_pick(self) -> None:
+        if self._crosshair.active:
+            return
+        if self._scanning:
+            QMessageBox.information(self, "提示", "扫描进行中，请先取消扫描")
+            return
+        self.hide()
+        QTimer.singleShot(120, self, self._crosshair.start)
+
+    def _on_crosshair_picked(self, x: int, y: int) -> None:
+        # 覆盖层已隐藏，稍等一拍让系统把准星层从命中测试里摘掉
+        QTimer.singleShot(150, self, lambda: self._resolve_crosshair_target(x, y))
+
+    def _on_crosshair_cancelled(self) -> None:
+        self._show_after_selection()
+        self.log("已取消准星拾取")
+
+    def _resolve_crosshair_target(self, x: Optional[int] = None, y: Optional[int] = None) -> Optional[int]:
+        """解析松手位置下的窗口并附加，返回命中的 PID（失败为 None）。"""
+        try:
+            window = self.backend.window_at(x, y)
+        except Exception as exc:
+            self._show_after_selection()
+            QMessageBox.critical(self, "准星解析失败", f"解析窗口所属进程时出错：{exc}")
+            self.log(f"准星解析失败：{exc}")
+            return None
+        self._show_after_selection()
+        if window is None:
+            QMessageBox.information(
+                self,
+                "未命中窗口",
+                "准星没有落在任何可见窗口上。\n请对准游戏窗口重试，或用下方列表选择进程。",
+            )
+            self.log("准星未命中可见窗口")
+            return None
+        self.log(
+            f"准星命中窗口：{window.display_title} → {window.process_name}"
+            f"（PID {window.pid}，{window.arch_label}）"
+        )
+        self.attach_pid(window.pid)
+        return window.pid
 
     def detach_process(self) -> None:
         if self._scanning:
@@ -670,10 +800,10 @@ class MainWindow(QMainWindow):
     def _start_scan_worker(self, scanner: Scanner, mode: ScanMode, value, *, first: bool) -> None:
         worker = ScanWorker(scanner, scanner.value_type, mode, value, self)
         scanner.set_progress(worker.progress.emit)
-        worker.progress.connect(self._on_scan_progress)
-        worker.completed.connect(self._on_scan_completed)
-        worker.failed.connect(self._on_scan_failed)
-        worker.finished.connect(self._on_scan_finished)
+        worker.progress.connect(self._on_scan_progress, Qt.QueuedConnection)
+        worker.completed.connect(self._on_scan_completed, Qt.QueuedConnection)
+        worker.failed.connect(self._on_scan_failed, Qt.QueuedConnection)
+        worker.finished.connect(self._on_scan_finished, Qt.QueuedConnection)
         self._scan_worker = worker
         self._set_scanning(True)
         worker.start()
@@ -1053,43 +1183,66 @@ class MainWindow(QMainWindow):
         if not self.backend.is_attached:
             self.log("提示：当前未附加进程，取词仍可进行，但无法扫描")
         self.hide()
-        QTimer.singleShot(120, self._selector.start)
+        # 带上下文对象，窗口销毁后定时器不会回调到已释放的对象
+        QTimer.singleShot(120, self, self._selector.start)
 
     def _on_region_selected(self, rect: QRect) -> None:
         # 先截图，再把主窗口显示出来，避免主窗口遮挡游戏画面被截进去
-        QTimer.singleShot(120, lambda: self._capture_and_ocr(rect))
+        QTimer.singleShot(120, self, lambda: self._capture_and_ocr(rect))
 
     def _on_selection_cancelled(self) -> None:
         self.show()
         self.log("已取消框选取词")
 
     def _capture_and_ocr(self, rect: QRect) -> None:
-        image = capture_rect(rect)
+        try:
+            image = capture_rect(rect)
+        except Exception as exc:
+            self._show_after_selection()
+            self.log(f"截图失败：{exc}")
+            QMessageBox.warning(self, "截图失败", f"截图时发生异常：{exc}")
+            return
+        self._show_after_selection()
+        if image.isNull():
+            QMessageBox.warning(self, "截图失败", "未能截取所选区域，请重试")
+            return
+        # QImage -> PIL 必须在主线程完成，工作线程只接收纯 Python 对象
+        try:
+            pil_image = qimage_to_pil(image)
+        except Exception as exc:
+            self.log(f"截图转换失败：{exc}")
+            QMessageBox.warning(self, "截图转换失败", str(exc))
+            return
+        self._start_ocr(pil_image)
+
+    def _show_after_selection(self) -> None:
         self.show()
         if self.isMinimized():
             self.showNormal()
         self.raise_()
         self.activateWindow()
-        if image.isNull():
-            QMessageBox.warning(self, "截图失败", "未能截取所选区域，请重试")
-            return
+
+    def _start_ocr(self, pil_image) -> None:
+        """在主线程准备引擎和线程，子线程只做 OCR 计算。"""
         engine = self._current_engine()
         if engine is None:
             return
         value_type = self._selected_value_type()
         self.capture_button.setEnabled(False)
-        worker = OcrWorker(image, engine, prefer_float=value_type.is_float, parent=self)
-        worker.completed.connect(self._on_ocr_completed)
-        worker.failed.connect(self._on_ocr_failed)
-        worker.finished.connect(self._on_ocr_finished)
+        worker = OcrWorker(pil_image, engine, prefer_float=value_type.is_float, parent=self)
+        # 显式 QueuedConnection：识别结果回到主线程再创建对话框
+        worker.completed.connect(self._on_ocr_completed, Qt.QueuedConnection)
+        worker.failed.connect(self._on_ocr_failed, Qt.QueuedConnection)
+        worker.finished.connect(self._on_ocr_finished, Qt.QueuedConnection)
         self._ocr_worker = worker
         self.statusBar().showMessage("正在识别截图…")
+        self.log(f"开始 OCR：引擎 {engine.label}，截图 {getattr(pil_image, 'size', '未知')}")
         worker.start()
 
-    def _on_ocr_completed(self, readout, image) -> None:
+    def _on_ocr_completed(self, readout, pil_image) -> None:
         self.statusBar().clearMessage()
         value_type = self._selected_value_type()
-        dialog = ConfirmOcrDialog(readout, image, value_type, self)
+        dialog = ConfirmOcrDialog(readout, pil_image, value_type, self)
         if dialog.exec() != QDialog.Accepted:
             self.log("已取消 OCR 结果确认")
             return
@@ -1129,6 +1282,11 @@ class MainWindow(QMainWindow):
     def log(self, message: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
         self.log_view.appendPlainText(f"[{stamp}] {message}")
+        if self.diagnostics is not None:
+            try:
+                self.diagnostics.log(message)
+            except Exception:
+                pass
 
     def inject_demo_values(self) -> None:
         """模拟后端专用：生成一批可供扫描的内存数据。"""
@@ -1159,18 +1317,19 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "使用说明",
-            "1) 选择进程并「附加」（建议管理员运行）。\n"
+            "1) 选进程：按住「准星拖拽」按钮拖到游戏窗口上松手，直接附加；也可在列表里选（默认只看有窗口的进程）。\n"
             "2) 点「框选识别」或按全局热键，拖框选中游戏里的数字，确认后填入首次值。\n"
             "3) 点「首次扫描」，回游戏让数值变化，再点「变大了 / 变小了 / 未变化」逐步收窄。\n"
             "4) 双击结果或点「加入地址簿」，命名后可直接写入数值；勾选锁定可定时写回。\n\n"
-            "提示：加密数值、自动指针搜索不在 v1 范围；已知指针链请用「手动地址 / 偏移链」输入。",
+            "附加失败会提示具体原因（权限不足 / 位数不匹配 / 受保护进程）。\n"
+            "提示：加密数值、自动指针搜索不在当前范围；已知指针链请用「手动地址 / 偏移链」输入。",
         )
 
     def show_about(self) -> None:
         QMessageBox.information(
             self,
             "关于 / 合规说明",
-            "游戏数据修改器（单机版）v1.0\n\n"
+            f"游戏数据修改器（单机版）v{__version__}\n\n"
             "技术栈：Python 3.11+ / PySide6 / ctypes(Win32) / psutil / OCR。\n"
             "仅面向单机、离线游戏，不提供绕过反作弊、远程线程注入、联网游戏修改能力。\n"
             "请自行确认使用场景合法合规，因使用本工具造成的后果由使用者承担。",
@@ -1187,19 +1346,23 @@ class MainWindow(QMainWindow):
             if self._scan_worker and self._scan_worker.isRunning():
                 if self.scanner:
                     self.scanner.cancel()
-                self._scan_worker.wait(1500)
+                self._scan_worker.wait(5000)
         except RuntimeError:
             pass
         try:
             if self._process_worker and self._process_worker.isRunning():
                 self._process_worker.cancel()
-                self._process_worker.wait(1500)
+                self._process_worker.wait(3000)
         except RuntimeError:
             pass
         try:
             if self._ocr_worker and self._ocr_worker.isRunning():
-                self._ocr_worker.wait(1500)
+                self._ocr_worker.wait(5000)
         except RuntimeError:
             pass
         self.backend.close()
         super().closeEvent(event)
+        # 主窗口是唯一常驻窗口（quitOnLastWindowClosed 已关闭），这里显式退出
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()

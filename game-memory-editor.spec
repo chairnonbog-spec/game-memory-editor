@@ -4,6 +4,10 @@
 用法（在项目根目录）：
     pyinstaller --noconfirm --clean game-memory-editor.spec
 
+调试构建（保留控制台，能看到 traceback）：
+    set GME_DEBUG_CONSOLE=1
+    pyinstaller --noconfirm --clean game-memory-editor.spec
+
 说明：
 - 图标留空（icon=None），需要时改成 .ico 路径即可；
 - winsdk 是可选依赖，只有打包机装了才收集；
@@ -16,6 +20,8 @@ import sys
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = SPECPATH if "SPECPATH" in globals() else os.getcwd()
+
+DEBUG_CONSOLE = os.environ.get("GME_DEBUG_CONSOLE", "").strip().lower() in ("1", "true", "yes", "on")
 
 hiddenimports = [
     "PySide6.QtCore",
@@ -68,7 +74,7 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=False,
+    console=DEBUG_CONSOLE,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

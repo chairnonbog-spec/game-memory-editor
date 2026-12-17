@@ -2,6 +2,11 @@ name: Build Windows EXE
 
 on:
   workflow_dispatch:
+    inputs:
+      debug_console:
+        description: "构建保留控制台的 debug 版本（便于查看报错）"
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -25,6 +30,19 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
+      - name: Configure build mode
+        shell: pwsh
+        env:
+          DEBUG_INPUT: ${{ inputs.debug_console }}
+        run: |
+          if ("$env:DEBUG_INPUT" -eq "true") {
+            "GME_DEBUG_CONSOLE=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "ARTIFACT_SUFFIX=-debug" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Debug console build enabled"
+          } else {
+            "ARTIFACT_SUFFIX=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
       - name: Install dependencies
         shell: pwsh
         run: |
@@ -43,7 +61,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: game-memory-editor-windows
+          name: game-memory-editor-windows${{ env.ARTIFACT_SUFFIX }}
           path: dist/GameMemoryEditor.exe
           if-no-files-found: error
           retention-days: 14

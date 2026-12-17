@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import os
 
-from .base import MemoryBackend, MemoryRegion, ProcessInfo, filter_processes
+from .base import (
+    AccessCheck,
+    AccessFailure,
+    MemoryBackend,
+    MemoryRegion,
+    ProcessInfo,
+    WindowInfo,
+    classify_access_error,
+    filter_processes,
+)
 
 
 def create_backend(prefer: str | None = None) -> MemoryBackend:
@@ -32,9 +41,13 @@ def backend_choices() -> dict[str, str]:
 
 
 __all__ = [
+    "AccessCheck",
+    "AccessFailure",
     "MemoryBackend",
     "MemoryRegion",
     "ProcessInfo",
+    "WindowInfo",
+    "classify_access_error",
     "filter_processes",
     "create_backend",
     "backend_choices",

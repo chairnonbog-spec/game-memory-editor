@@ -22,11 +22,14 @@ from PySide6.QtWidgets import (
 from ..core.address_book import AddressEntry
 from ..core.pointer import parse_address, parse_offsets, resolve_pointer_chain
 from ..core.value_types import ValueType
-from .capture import pil_to_pixmap, qimage_to_pil
+from .capture import pil_to_pixmap
 
 
 class ConfirmOcrDialog(QDialog):
-    """展示截图与识别结果，确认后作为首次扫描值。"""
+    """展示截图与识别结果，确认后作为首次扫描值。
+
+    ``image`` 必须是由主线程传入的 PIL.Image（不要传 QImage/QPixmap）。
+    """
 
     def __init__(self, readout, image, value_type: ValueType, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -41,7 +44,7 @@ class ConfirmOcrDialog(QDialog):
         preview.setMinimumHeight(110)
         preview.setStyleSheet("background:#1d2433;border:1px solid #33415c;border-radius:4px;")
         try:
-            pixmap = pil_to_pixmap(qimage_to_pil(image))
+            pixmap = pil_to_pixmap(image)
             preview.setPixmap(
                 pixmap.scaled(420, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             )

@@ -47,13 +47,17 @@ def capture_rect(rect: QRect) -> QImage:
                 max(1, int(round(inter.height() * screen_dpr))),
             )
             crop = shot.copy(source)
+            # QPainter.drawImage 只接受 QImage，QPixmap 必须先转换
+            crop_image = crop.toImage() if not crop.isNull() else QImage()
+            if crop_image.isNull():
+                continue
             dest = QRect(
                 int(round((inter.x() - rect.x()) * dpr)),
                 int(round((inter.y() - rect.y()) * dpr)),
                 max(1, int(round(inter.width() * dpr))),
                 max(1, int(round(inter.height() * dpr))),
             )
-            painter.drawImage(dest, crop)
+            painter.drawImage(dest, crop_image)
     finally:
         painter.end()
     return target

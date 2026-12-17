@@ -15,7 +15,17 @@ from ctypes import wintypes
 from typing import Optional
 
 from ..core.errors import MemoryAccessError, ProcessError
-from .base import MemoryBackend, MemoryRegion, ProcessInfo, filter_processes
+from .base import (
+    AccessCheck,
+    MemoryBackend,
+    MemoryRegion,
+    ProcessInfo,
+    WindowInfo,
+    arch_label,
+    arch_mismatch,
+    classify_access_error,
+    filter_processes,
+)
 
 # ---------------------------------------------------------------- 常量
 PROCESS_QUERY_INFORMATION = 0x0400
@@ -23,6 +33,8 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_VM_OPERATION = 0x0008
 PROCESS_VM_READ = 0x0010
 PROCESS_VM_WRITE = 0x0020
+
+GA_ROOT = 2
 
 MEM_COMMIT = 0x1000
 MEM_PRIVATE = 0x20000
@@ -107,6 +119,77 @@ def _kernel32():
     return lib
 
 
+_USER32 = None
+
+
+def _user32():
+    """加载并配置 user32 的窗口枚举 / 命中测试函数原型。"""
+    global _USER32
+    _require_windows()
+    if _USER32 is not None:
+        return _USER32
+    lib = ctypes.WinDLL("user32", use_last_error=True)
+    lib.IsWindowVisible.argtypes = [wintypes.HWND]
+    lib.IsWindowVisible.restype = wintypes.BOOL
+    lib.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    lib.GetWindowTextLengthW.restype = ctypes.c_int
+    lib.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    lib.GetWindowTextW.restype = ctypes.c_int
+    lib.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    lib.GetWindowThreadProcessId.restype = wintypes.DWORD
+    lib.WindowFromPoint.argtypes = [wintypes.POINT]
+    lib.WindowFromPoint.restype = wintypes.HWND
+    lib.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    lib.GetAncestor.restype = wintypes.HWND
+    lib.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    lib.GetCursorPos.restype = wintypes.BOOL
+    _USER32 = lib
+    return lib
+
+
+def host_bits() -> int:
+    """当前解释器位数（32 / 64）。"""
+    return 64 if sys.maxsize > 2**32 else 32
+
+
+def _window_title(user32, hwnd: int) -> str:
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buffer, length + 1)
+    return buffer.value
+
+
+def _process_meta(pid: int) -> tuple[str, str, str]:
+    """返回目标的 (进程名, exe 路径, 架构)；查不到时给出占位名。"""
+    name = ""
+    exe = ""
+    try:
+        import psutil
+
+        proc = psutil.Process(int(pid))
+        name = proc.name() or ""
+        try:
+            exe = proc.exe() or ""
+        except Exception:
+            exe = ""
+    except Exception:
+        pass
+    arch = "unknown"
+    try:
+        kernel32 = _kernel32()
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if handle:
+            try:
+                arch = _query_arch(handle)
+            finally:
+                kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return name or f"PID {pid}", exe, arch
+
+
 def is_elevated() -> bool:
     """当前进程是否以管理员权限运行（用于界面提示）。"""
     if os.name != "nt":
@@ -188,33 +271,113 @@ class Win32MemoryBackend(MemoryBackend):
                 continue
         return filter_processes(infos, name_filter)
 
+    # ------------------------------------------------------------------ 窗口
+    def list_windows(self) -> list[WindowInfo]:
+        """枚举可见的顶层窗口（EnumWindows + IsWindowVisible）。"""
+        _require_windows()
+        user32 = _user32()
+        self_pid = os.getpid()
+        found: list[tuple[int, int]] = []
+
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+
+        def callback(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            # 跳过本工具自身进程，避免误附加到自己
+            if pid.value and int(pid.value) != self_pid:
+                found.append((int(hwnd), int(pid.value)))
+            return True
+
+        callback_ref = enum_proc_type(callback)
+        user32.EnumWindows(callback_ref, 0)
+
+        windows: list[WindowInfo] = []
+        cache: dict[int, tuple[str, str, str]] = {}
+        for hwnd, pid in found:
+            if pid not in cache:
+                cache[pid] = _process_meta(pid)
+            name, exe, arch = cache[pid]
+            windows.append(
+                WindowInfo(
+                    hwnd=hwnd,
+                    title=_window_title(user32, hwnd),
+                    pid=pid,
+                    process_name=name,
+                    exe_path=exe,
+                    arch=arch,
+                )
+            )
+        return windows
+
+    def window_at(self, x: Optional[int] = None, y: Optional[int] = None) -> Optional[WindowInfo]:
+        """准星拾取：WindowFromPoint → GetAncestor(GA_ROOT) → 所属 PID。"""
+        _require_windows()
+        user32 = _user32()
+        if x is None or y is None:
+            point = wintypes.POINT()
+            if not user32.GetCursorPos(ctypes.byref(point)):
+                return None
+            x, y = point.x, point.y
+        hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+        if not hwnd:
+            return None
+        root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
+        if not pid.value:
+            return None
+        # 命中本工具自己的窗口时不做解析，避免误附加
+        if int(pid.value) == os.getpid():
+            return None
+        name, exe, arch = _process_meta(int(pid.value))
+        return WindowInfo(
+            hwnd=int(root),
+            title=_window_title(user32, root),
+            pid=int(pid.value),
+            process_name=name,
+            exe_path=exe,
+            arch=arch,
+        )
+
+    def preflight(self, pid: int) -> AccessCheck:
+        """附加前用真实访问权限试开一次句柄，并给出失败分类。"""
+        _require_windows()
+        name, _exe, arch = _process_meta(pid)
+        bits = host_bits()
+        if arch_mismatch(arch, bits):
+            return classify_access_error(0, arch, name, bits)
+        kernel32 = _kernel32()
+        access = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION
+        handle = kernel32.OpenProcess(access, False, int(pid))
+        if not handle:
+            return classify_access_error(ctypes.get_last_error(), arch, name, bits)
+        kernel32.CloseHandle(handle)
+        return AccessCheck(
+            ok=True,
+            message=f"可读写「{name}」（{arch_label(arch)}）",
+            arch=arch,
+        )
+
     def attach(self, pid: int) -> ProcessInfo:
         _require_windows()
         if self._handle:
             self.detach()
         kernel32 = _kernel32()
-        access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE
+        name, exe, arch = _process_meta(pid)
+        access = PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE
         handle = kernel32.OpenProcess(access, False, int(pid))
         if not handle:
             error = ctypes.get_last_error()
-            hint = ""
-            if error == 5:
-                hint = "（拒绝访问：请以管理员身份运行本工具，或该进程受系统保护）"
-            raise ProcessError(f"打开进程 PID {pid} 失败，错误码 {error}{hint}")
+            check = classify_access_error(error, arch, name, host_bits())
+            raise ProcessError(f"打开进程 PID {pid} 失败：{check.message}")
         self._handle = handle
         self._attached_pid = int(pid)
-        arch = _query_arch(handle)
-        name = ""
-        exe = ""
-        try:
-            import psutil
-
-            proc = psutil.Process(pid)
-            name = proc.name()
-            exe = proc.exe()
-        except Exception:
-            pass
-        self._process = ProcessInfo(pid=pid, name=name or f"PID {pid}", arch=arch, exe_path=exe)
+        self._process = ProcessInfo(pid=pid, name=name, arch=arch, exe_path=exe)
         return self._process
 
     def detach(self) -> None:

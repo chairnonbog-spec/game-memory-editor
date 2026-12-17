@@ -9,15 +9,19 @@ from ..core.value_types import Number, ValueType
 
 
 class ProcessListWorker(QThread):
-    """枚举进程（Windows 下需要逐个查询架构，可能较慢）。"""
+    """枚举窗口与进程（Windows 下需要逐个查询架构，可能较慢）。
 
-    loaded = Signal(list)
+    默认只取可见顶层窗口；``include_all=True`` 时再补一份完整进程列表，
+    用于「显示全部进程（含无窗口）」开关。关键字过滤在界面层完成。
+    """
+
+    loaded = Signal(list, list)  # windows, processes
     failed = Signal(str)
 
-    def __init__(self, backend, name_filter: str = "", parent=None) -> None:
+    def __init__(self, backend, include_all: bool = False, parent=None) -> None:
         super().__init__(parent)
         self._backend = backend
-        self._name_filter = name_filter
+        self._include_all = include_all
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -25,13 +29,14 @@ class ProcessListWorker(QThread):
 
     def run(self) -> None:
         try:
-            processes = self._backend.list_processes(self._name_filter)
+            windows = self._backend.list_windows()
+            processes = self._backend.list_processes("") if self._include_all else []
         except Exception as exc:
             if not self._cancelled:
                 self.failed.emit(str(exc))
             return
         if not self._cancelled:
-            self.loaded.emit(processes)
+            self.loaded.emit(windows, processes)
 
 
 class ScanWorker(QThread):
@@ -68,24 +73,26 @@ class ScanWorker(QThread):
 
 
 class OcrWorker(QThread):
-    """把截图交给 OCR 引擎识别（含预处理与数值解析）。"""
+    """在子线程里做纯计算：PIL 图像预处理 + OCR + 数值解析。
 
-    completed = Signal(object, object)  # OcrReadout, QImage
+    注意：这里**不创建/操作任何 QWidget、QPixmap、QDialog**，
+    QImage 到 PIL 的转换在进入线程前由主线程完成。
+    """
+
+    completed = Signal(object, object)  # OcrReadout, PIL.Image
     failed = Signal(str)
 
-    def __init__(self, image, engine, prefer_float: bool = False, parent=None) -> None:
+    def __init__(self, pil_image, engine, prefer_float: bool = False, parent=None) -> None:
         super().__init__(parent)
-        self._image = image
+        self._image = pil_image
         self._engine = engine
         self._prefer_float = prefer_float
 
     def run(self) -> None:
         from ..ocr.pipeline import read_number
-        from .capture import qimage_to_pil
 
         try:
-            pil_image = qimage_to_pil(self._image)
-            readout = read_number(pil_image, self._engine, prefer_float=self._prefer_float)
+            readout = read_number(self._image, self._engine, prefer_float=self._prefer_float)
         except Exception as exc:
             self.failed.emit(str(exc))
             return
